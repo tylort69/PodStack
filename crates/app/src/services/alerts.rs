@@ -74,6 +74,19 @@ pub fn show_app(character: Option<i64>) {
     }
 }
 
+/// Hides the main window (to the tray) so that showing it again brings it back as it was. GTK forgets a maximized
+/// state it didn't set itself (the maximize button, double-clicking the title bar) and shows the window again
+/// unmaximized, so this tells GTK once the window is hidden.
+pub fn hide_app(win: &impl IsA<gtk::Window>) {
+    let win = win.upcast_ref::<gtk::Window>();
+    let maximized = win.is_maximized();
+    win.set_visible(false);
+    if maximized {
+        // hidden, so this only sets how the window comes back
+        win.maximize();
+    }
+}
+
 /// The app icon as a file, for notification daemons that want a path.
 fn icon_path() -> Option<String> {
     static PATH: OnceLock<Option<String>> = OnceLock::new();

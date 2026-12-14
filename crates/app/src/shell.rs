@@ -19,7 +19,13 @@ struct Shell {
     back: gtk::Button,
     actions: gtk::Box,
     content: gtk::Box,
-    scroller: RefCell<Option<gtk::ScrolledWindow>>,
+    /// The scrolled window around scrolling pages. A live rebuild puts the new content in this same one, so the
+    /// position and a scroll still under way (wheel animation, touchpad momentum) carry on.
+    scroller: gtk::ScrolledWindow,
+    /// When the user last scrolled, clicked, typed or resized the window, and whether a mouse button is held down
+    /// (dragging a scrollbar or the window frame). Live rebuilds wait until they've stopped for a moment.
+    last_input: Rc<Cell<std::time::Instant>>,
+    button_down: Rc<Cell<bool>>,
     history: RefCell<Vec<Route>>,
     live: Cell<bool>,
     rebuild_pending: Cell<bool>,
@@ -33,39 +39,6 @@ struct Shell {
     snack_timer: RefCell<Option<glib::SourceId>>,
 }
 
-/// GTK 4 on Windows doesn't follow size changes Windows makes itself (resizing by the frame, the maximize button,
-/// snapping), so it keeps its old default size and maximized state, and the next time anything in the window asks
-/// for a new size it puts the window back to those. Each time the surface lays out, this tells GTK what Windows
-/// has: the size as the new default, and whether the window is maximized. (GTK issue 5088.)
-#[cfg(windows)]
-fn keep_size(window: &gtk::ApplicationWindow) {
-    window.connect_realize(|win| {
-        let Some(surface) = win.surface() else { return };
-        let weak = win.downgrade();
-        surface.connect_layout(move |_, w, h| {
-            let Some(win) = weak.upgrade() else { return };
-            let Some(hwnd) = crate::theme::hwnd(win.upcast_ref()) else { return };
-            let (maximized, minimized) = podstack_core::platform::window_state(hwnd);
-            if minimized || win.is_fullscreen() {
-                return;
-            }
-            if maximized {
-                if !win.is_maximized() {
-                    win.maximize();
-                }
-                return;
-            }
-            // the size first, so a stale maximized state unmaximizes to this size rather than the old one
-            if w > 0 && h > 0 && win.default_size() != (w, h) {
-                win.set_default_size(w, h);
-            }
-            if win.is_maximized() {
-                win.unmaximize();
-            }
-        });
-    });
-}
-
 pub fn build(app: &gtk::Application, core: Arc<Core>) -> gtk::ApplicationWindow {
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -76,8 +49,6 @@ pub fn build(app: &gtk::Application, core: Arc<Core>) -> gtk::ApplicationWindow 
         .build();
     window.set_size_request(760, 520);
     window.connect_realize(|win| crate::theme::style_frame(win.upcast_ref(), &crate::theme::current()));
-    #[cfg(windows)]
-    keep_size(&window);
     if let Ok(t) = std::env::var("PODSTACK_DEBUG_WIDTHS") {
         debug_widths(&window, t.parse().unwrap_or(600));
     }
@@ -178,7 +149,9 @@ pub fn build(app: &gtk::Application, core: Arc<Core>) -> gtk::ApplicationWindow 
         back: back.clone(),
         actions,
         content,
-        scroller: RefCell::new(None),
+        scroller: w::scrolled(&gtk::Box::new(gtk::Orientation::Vertical, 0)),
+        last_input: Rc::new(Cell::new(std::time::Instant::now())),
+        button_down: Rc::new(Cell::new(false)),
         history: RefCell::new(vec![]),
         live: Cell::new(true),
         rebuild_pending: Cell::new(false),
@@ -259,12 +232,36 @@ pub fn build(app: &gtk::Application, core: Arc<Core>) -> gtk::ApplicationWindow 
         window.connect_close_request(move |win| {
             core.flush();
             if services::tray::close_to_tray(&core) {
-                win.set_visible(false);
+                services::alerts::hide_app(win);
                 glib::Propagation::Stop
             } else {
                 glib::Propagation::Proceed
             }
         });
+    }
+
+    // what the user is doing, so live rebuilds can wait for a quiet moment
+    {
+        let input = gtk::EventControllerLegacy::new();
+        input.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (last, down) = (shell.last_input.clone(), shell.button_down.clone());
+        input.connect_event(move |_, ev| {
+            use gtk::gdk::EventType as E;
+            match ev.event_type() {
+                E::ButtonPress | E::TouchBegin => down.set(true),
+                E::ButtonRelease | E::TouchEnd | E::TouchCancel => down.set(false),
+                E::Scroll | E::KeyPress | E::TouchpadSwipe | E::TouchpadPinch => {}
+                _ => return glib::Propagation::Proceed,
+            }
+            last.set(std::time::Instant::now());
+            glib::Propagation::Proceed
+        });
+        window.add_controller(input);
+        // the window's size is remembered as its default size, so this changes while it's being resized
+        for prop in ["default-width", "default-height", "maximized"] {
+            let last = shell.last_input.clone();
+            window.connect_notify_local(Some(prop), move |_, _| last.set(std::time::Instant::now()));
+        }
     }
 
     // live updates
@@ -342,7 +339,6 @@ impl Shell {
     /// Builds the current route's page and shows it (keeping the scroll position when `keep_scroll`).
     fn show(self: &Rc<Self>, keep_scroll: bool) {
         let route = self.ctx.route();
-        let old_scroll = if keep_scroll { self.scroller.borrow().as_ref().map(|s| s.vadjustment().value()) } else { None };
         let page: Page = pages::build(&self.ctx, route);
         self.title.set_text(&page.title);
         self.ctx.window().set_title(Some(&format!("{} — {}", page.title, config::APP_NAME)));
@@ -357,23 +353,71 @@ impl Shell {
             a.set_valign(gtk::Align::Center);
             self.actions.append(a);
         }
-        while let Some(c) = self.content.first_child() {
-            self.content.remove(&c);
+        // A scrolling page stays in the same scrolled window: taking that out and back in would stop a scroll in
+        // progress.
+        let mut c = self.content.first_child();
+        while let Some(w) = c {
+            c = w.next_sibling();
+            if !(page.scroll && w == *self.scroller.upcast_ref::<gtk::Widget>()) {
+                self.content.remove(&w);
+            }
         }
         if page.scroll {
-            let sw = w::scrolled(&page.content);
-            self.content.append(&sw);
-            if let Some(v) = old_scroll {
-                let adj = sw.vadjustment();
-                // the new content has no height until laid out
-                glib::idle_add_local_once(move || adj.set_value(v));
+            let sw = &self.scroller;
+            let adj = sw.vadjustment();
+            let keep = if keep_scroll { adj.value() } else { 0.0 };
+            sw.set_child(Some(&page.content));
+            adj.set_value(keep);
+            // The new content may not be measured yet, which clamps the position: put it back once there's room,
+            // unless the user has scrolled since.
+            if keep > 0.0 && adj.value() < keep {
+                let clamped = adj.value();
+                let frames = Cell::new(0);
+                sw.add_tick_callback(move |_, _| {
+                    frames.set(frames.get() + 1);
+                    if adj.value() != clamped {
+                        return glib::ControlFlow::Break;
+                    }
+                    if adj.upper() - adj.page_size() >= keep {
+                        adj.set_value(keep);
+                        return glib::ControlFlow::Break;
+                    }
+                    if frames.get() < 30 {
+                        glib::ControlFlow::Continue
+                    } else {
+                        glib::ControlFlow::Break
+                    }
+                });
             }
-            *self.scroller.borrow_mut() = Some(sw);
+            if sw.parent().is_none() {
+                self.content.append(sw);
+            }
         } else {
             page.content.set_vexpand(true);
             self.content.append(&page.content);
-            *self.scroller.borrow_mut() = None;
         }
+    }
+
+    /// Whether the user is busy with the window right now (scrolling, dragging, resizing, typing): rebuilding the page
+    /// then would undo a scroll or stall a resize.
+    fn user_busy(&self) -> bool {
+        self.button_down.get() || self.last_input.get().elapsed() < std::time::Duration::from_millis(1500)
+    }
+
+    /// Rebuilds the live page soon, once the user isn't busy with the window.
+    fn schedule_rebuild(self: &Rc<Self>, delay_ms: u64) {
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+            let Some(s) = weak.upgrade() else { return };
+            if s.user_busy() {
+                s.schedule_rebuild(500);
+                return;
+            }
+            s.rebuild_pending.set(false);
+            if s.live.get() {
+                s.show(true);
+            }
+        });
     }
 
     fn on_event(self: &Rc<Self>, ev: &Event) {
@@ -404,15 +448,7 @@ impl Shell {
         }
         if relevant && self.live.get() && !self.rebuild_pending.get() {
             self.rebuild_pending.set(true);
-            let weak = Rc::downgrade(self);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(800), move || {
-                if let Some(s) = weak.upgrade() {
-                    s.rebuild_pending.set(false);
-                    if s.live.get() {
-                        s.show(true);
-                    }
-                }
-            });
+            self.schedule_rebuild(800);
         }
     }
 

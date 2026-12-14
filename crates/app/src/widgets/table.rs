@@ -296,6 +296,7 @@ impl<T: 'static> Table<T> {
         frame.set_overflow(gtk::Overflow::Hidden);
         if self.own_scroll {
             let sw = gtk::ScrolledWindow::new();
+            super::no_double_momentum(&sw);
             sw.set_child(Some(&cv));
             sw.set_vexpand(true);
             sw.set_hexpand(true);
@@ -316,6 +317,7 @@ impl<T: 'static> Table<T> {
             frame.set_vexpand(self.max_height.is_none());
         } else {
             let sw = gtk::ScrolledWindow::new();
+            super::no_double_momentum(&sw);
             sw.set_vscrollbar_policy(gtk::PolicyType::Never);
             sw.set_child(Some(&cv));
             sw.set_propagate_natural_height(true);

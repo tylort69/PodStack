@@ -489,10 +489,20 @@ pub fn confirm(ctx: &Ctx, title: &str, body: &str, yes_label: &str, danger: bool
 /// A vertical scrolled container that fills its parent.
 pub fn scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
     let s = gtk::ScrolledWindow::new();
+    no_double_momentum(&s);
     s.set_hscrollbar_policy(gtk::PolicyType::Never);
     s.set_vexpand(true);
     s.set_child(Some(child));
     s
+}
+
+/// On Windows the touchpad driver already keeps a scroll gliding after the fingers lift, and GTK's own kinetic
+/// scrolling adds a second glide on top, so lists overshoot where the user meant to stop. Elsewhere this does nothing.
+pub fn no_double_momentum(s: &gtk::ScrolledWindow) {
+    #[cfg(windows)]
+    s.set_kinetic_scrolling(false);
+    #[cfg(not(windows))]
+    let _ = s;
 }
 
 /// Puts text on the clipboard.

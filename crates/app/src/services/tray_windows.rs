@@ -146,7 +146,7 @@ fn show_icon(hide_window: bool) {
             // only hide once the icon is there to bring the window back
             if hide_window {
                 if let Some(w) = window() {
-                    w.set_visible(false);
+                    super::alerts::hide_app(&w);
                 }
             }
         }
@@ -170,7 +170,7 @@ fn apply_settings() {
 fn on_menu(id: &str) {
     match id {
         "toggle" => match window() {
-            Some(w) if w.is_visible() => w.set_visible(false),
+            Some(w) if w.is_visible() => super::alerts::hide_app(&w),
             _ => super::alerts::show_app(None),
         },
         "quit" => {

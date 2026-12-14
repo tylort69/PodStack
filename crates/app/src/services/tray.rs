@@ -219,7 +219,7 @@ fn spawn(hide_window: bool) {
                     // only hide once the icon is there to bring the window back
                     if hide_window {
                         if let Some(w) = window() {
-                            w.set_visible(false);
+                            super::alerts::hide_app(&w);
                         }
                     }
                     update();
@@ -244,7 +244,7 @@ fn on_msg(msg: Msg) {
         Msg::Show => super::alerts::show_app(None),
         Msg::Open(id) => super::alerts::show_app(Some(id)),
         Msg::Toggle => match window() {
-            Some(w) if w.is_visible() => w.set_visible(false),
+            Some(w) if w.is_visible() => super::alerts::hide_app(&w),
             _ => super::alerts::show_app(None),
         },
         Msg::Quit => {
