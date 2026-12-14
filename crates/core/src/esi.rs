@@ -347,6 +347,17 @@ impl<'a> Request<'a> {
         parse_body(&res.body)
     }
 
+    /// Asks for one page of a paginated endpoint.
+    pub fn page(self, page: u32) -> Self {
+        self.clone_with_page(page)
+    }
+
+    /// Like [`json`](Self::json), with the page count ESI reported (X-Pages).
+    pub async fn json_paged<T: DeserializeOwned>(self) -> Result<(T, u32)> {
+        let res = self.send().await?;
+        Ok((parse_body(&res.body)?, res.pages))
+    }
+
     /// GETs every page of a paginated endpoint (ESI reports the count in X-Pages) and concatenates them.
     pub async fn all_pages<T: DeserializeOwned>(self) -> Result<Vec<T>> {
         let first = self.clone_with_page(1).send().await?;
