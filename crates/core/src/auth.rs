@@ -1,4 +1,10 @@
-//! EVE login tokens per character, refreshed on demand. Kept in `auth.json` (mode 0600) in the data directory.
+//! EVE login tokens per character, refreshed on demand. Kept in `auth.json` (mode 0600) in the data directory,
+//! with a copy in `auth.bak.json` that's used if `auth.json` is ever unreadable.
+//!
+//! EVE may hand out a new refresh token with each refresh and stop accepting the old one, so a refresh that EVE
+//! answered but PodStack never saved would force a new login. Quitting (also to install an update) therefore waits
+//! for refreshes under way ([`AuthStore::finish_refreshes`]), and a refresh EVE turns down is retried once with the
+//! token on disk, in case another copy of PodStack (the one an update starts) saved a newer one.
 
 use crate::esi::{Auth, EsiError};
 use crate::sso::{self, SsoError};
@@ -6,6 +12,7 @@ use crate::{config, store};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,22 +88,61 @@ pub struct AuthStore {
     chars: parking_lot::Mutex<BTreeMap<i64, AuthorizedCharacter>>,
     // one refresh per character at a time
     locks: parking_lot::Mutex<BTreeMap<i64, Arc<tokio::sync::Mutex<()>>>>,
+    /// Set while quitting: no new refreshes start.
+    closing: AtomicBool,
 }
 
 fn path() -> std::path::PathBuf {
     store::data_dir().join("auth.json")
 }
 
+fn backup_path() -> std::path::PathBuf {
+    store::data_dir().join("auth.bak.json")
+}
+
 impl AuthStore {
     pub fn load() -> Self {
-        let file: AuthFile = store::read_json(&path()).unwrap_or_default();
-        AuthStore { chars: parking_lot::Mutex::new(file.characters), locks: Default::default() }
+        let file: AuthFile = match store::read_json(&path()) {
+            Some(f) => f,
+            None => match store::read_json::<AuthFile>(&backup_path()) {
+                Some(f) if path().exists() || path().with_extension("json.corrupt").exists() => {
+                    tracing::warn!("auth.json couldn't be read: using the logins in auth.bak.json");
+                    f
+                }
+                _ => AuthFile::default(),
+            },
+        };
+        AuthStore { chars: parking_lot::Mutex::new(file.characters), locks: Default::default(), closing: AtomicBool::new(false) }
     }
 
     fn save_locked(chars: &BTreeMap<i64, AuthorizedCharacter>) {
         let file = AuthFile { characters: chars.clone() };
         if let Err(e) = store::write_json(&path(), &file, true) {
             tracing::error!("saving auth.json: {e}");
+        } else if let Err(e) = store::write_json(&backup_path(), &file, true) {
+            tracing::warn!("saving auth.bak.json: {e}");
+        }
+    }
+
+    /// The refresh token saved on disk for `id`, read fresh (another copy of PodStack may have saved a newer one).
+    fn saved_refresh_token(id: i64) -> Option<String> {
+        let bytes = std::fs::read(path()).ok()?;
+        let file: AuthFile = serde_json::from_slice(&bytes).ok()?;
+        file.characters.get(&id).map(|c| c.refresh_token.clone())
+    }
+
+    /// Stops new refreshes and waits (up to `limit`) for the ones under way to finish and be saved. Call before
+    /// quitting.
+    pub async fn finish_refreshes(&self, limit: std::time::Duration) {
+        self.closing.store(true, Ordering::SeqCst);
+        let locks: Vec<_> = self.locks.lock().values().cloned().collect();
+        let wait = async {
+            for l in &locks {
+                let _ = l.lock().await;
+            }
+        };
+        if tokio::time::timeout(limit, wait).await.is_err() {
+            tracing::warn!("quitting with a token refresh still under way");
         }
     }
 
@@ -156,7 +202,18 @@ impl AuthStore {
                 client: r.client_problem,
             });
         }
-        let result = sso::refresh(http, &ch.client_id, &ch.refresh_token).await;
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(EsiError::Token { message: "PodStack is quitting".into(), permanent: false, client: false });
+        }
+        let mut result = sso::refresh(http, &ch.client_id, &ch.refresh_token).await;
+        if let Err(SsoError::Rejected { error, .. }) = &result {
+            if error == "invalid_grant" {
+                if let Some(saved) = Self::saved_refresh_token(id).filter(|t| *t != ch.refresh_token) {
+                    tracing::info!("refresh token for {id} was turned down; trying the newer one on disk");
+                    result = sso::refresh(http, &ch.client_id, &saved).await;
+                }
+            }
+        }
         let mut chars = self.chars.lock();
         let Some(entry) = chars.get_mut(&id) else { return Err(EsiError::NotAuthorized) };
         match result {

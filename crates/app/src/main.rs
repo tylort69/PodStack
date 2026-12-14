@@ -94,6 +94,8 @@ fn main() -> glib::ExitCode {
     });
 
     let code = app.run();
+    // a token refresh EVE has answered must be saved, or the character would have to log in again
+    rt::RUNTIME.block_on(core.auth.finish_refreshes(std::time::Duration::from_secs(5)));
     core.flush();
     // an update waiting to install goes in now that the window is gone and the data is written
     podstack_core::features::updates::run_pending();
