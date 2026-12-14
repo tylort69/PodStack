@@ -119,8 +119,9 @@ For alliance pilots juggling several fleets and several characters.
   for one pilot. A doctrine can also name **places** its ships must be (stations, structures or whole systems, such
   as a SIG's staging): then the target applies at each place and only ships there count. Places are found by name,
   including private structures your characters can dock at, with no assets needed there. A **shopping list** for
-  each character, or for the characters you pick, prices the rest at Jita and says where to take it; copy it into
-  the game's Multibuy or save it as a CSV file.
+  each character, or for the characters you pick, says where to take the rest and prices it at Jita when you ask
+  (**Get Jita prices**: pricing takes an ESI request per item type); copy it into the game's Multibuy (in parts of
+  100 items, as many as Multibuy takes) or save it as a CSV file.
 
 <img src="docs/screenshots/doctrines.png" width="100%" alt="A doctrine with its fits and who can fly each">
 
@@ -270,6 +271,11 @@ or install the desktop entry in [`packaging/`](packaging) alongside it.
 [developers.eveonline.com](https://developers.eveonline.com) with a callback such as
 `http://127.0.0.1:8766/callback` and the scopes PodStack uses, then enter its client id and callback in
 **Settings → EVE login**.
+
+**Your data is saved**: PodStack shows every character's saved data at once and fetches fresh data from ESI in the
+background, with "Updating 7 of 200" in the top bar while it does. **Settings → Data → ESI data** sets how old data
+may get before it's fetched again (from as soon as ESI has newer data up to a week, for far fewer ESI calls with many
+characters) and has **Refresh all now**.
 
 **When PodStack asks for a new permission** (for example corporation contracts, used by buyback and courier
 corporations), log the character in again with **Add character**. If you use your own EVE application, enable the
