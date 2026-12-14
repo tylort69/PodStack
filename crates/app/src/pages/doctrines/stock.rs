@@ -150,15 +150,26 @@ pub fn build(ctx: &Ctx) -> Page {
             groups.iter().flat_map(|g| &g.characters).flat_map(|c| &c.to_buy).flat_map(|p| &p.cost.unpriced).map(String::as_str).collect();
         unpriced.sort();
         unpriced.dedup();
-        body.append(&w::banner(
+        // One line however many items there are: listing them all here filled the screen with many doctrines, so
+        // the names go in the tooltip.
+        let n = unpriced.len();
+        let banner = w::banner(
             "info",
             &format!(
-                "{} fit(s) to buy include items nobody sells at Jita 4-4 ({}): their cost leaves those items out.",
+                "{} fit{} to buy include {n} item{} nobody sells at Jita 4-4, left out of the cost. Hover to see which.",
                 t.partly_priced,
-                unpriced.join(", ")
+                if t.partly_priced == 1 { "" } else { "s" },
+                if n == 1 { "" } else { "s" },
             ),
             w::BannerKind::Notice,
-        ));
+        );
+        const SHOWN: usize = 40;
+        let mut tip = unpriced.iter().take(SHOWN).copied().collect::<Vec<_>>().join("\n");
+        if n > SHOWN {
+            tip.push_str(&format!("\n…and {} more", n - SHOWN));
+        }
+        banner.set_tooltip_text(Some(&tip));
+        body.append(&banner);
     }
     let unloaded = chars.iter().filter(|c| c.skills.is_none()).count();
     if unloaded > 0 {
