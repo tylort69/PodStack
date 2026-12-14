@@ -1,10 +1,13 @@
 //! Doctrines › Stock: every pilot's stock of the doctrine fits it can fly. For each character (by
 //! account) and doctrine: how many ships of each fit it should keep (its stock target), how many it has and where,
-//! and a shopping list for the rest priced at Jita, for each character and for all of them together, to copy into
+//! and a shopping list for the rest priced at Jita 4-4 or a player structure's market (`market`), for each character and for all of them together, to copy into
 //! the game's Multibuy or save as a file. Targets are set in the dialog in `targets`; the calculations are in
 //! `features::doctrine_inventory`.
 
+mod market;
 mod targets;
+
+use market::PriceAt;
 
 use crate::ctx::{Ctx, Page, Route};
 use super::{tab_bar, Tab};
@@ -18,6 +21,7 @@ use podstack_core::features::accounts;
 use podstack_core::features::contracts::csv;
 use podstack_core::features::doctrine_inventory::{self as inv, Basis, CharacterInventory, Cost, Holding, Options, OwnedShip, Purchase, Source, StockPlace, Targets};
 use podstack_core::features::doctrines::{self as dc, Readiness};
+use podstack_core::features::structure_market::{self as sm, Problem};
 use podstack_core::{config, fmt};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -36,13 +40,20 @@ const CSS: &str = "
 ";
 
 thread_local! {
-    /// Jita prices fetched this session, by type (only types someone sells).
+    /// Prices at the chosen market fetched this session, by type (only types someone sells there).
     static PRICES: RefCell<HashMap<i64, f64>> = RefCell::new(HashMap::new());
     /// Types asked for (priced or not), so a rebuild doesn't ask again for types nobody sells.
     static ASKED: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
     /// Types being fetched right now.
     static PENDING: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
-    /// Whether the user asked for Jita prices this session. Pricing a big stock list takes an order-book request per
+    /// Types the market answered for with no sell orders: only these are "not sold", not types still unasked or
+    /// whose price failed to load.
+    static NO_SELLERS: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+    /// The market (structure id, 0 for Jita) the prices above are for: picking another one starts over.
+    static MARKET: Cell<i64> = const { Cell::new(0) };
+    /// Why the last fetch couldn't price anything (no access to a structure's market, say).
+    static PROBLEM: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Whether the user asked for prices this session. Pricing a big stock list takes an order-book request per
     /// item type, so it waits for the user to ask.
     static PRICING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether PODSTACK_STOCK_TARGETS has opened the dialog already.
@@ -101,6 +112,15 @@ pub fn build(ctx: &Ctx) -> Page {
         }
     }
 
+    let at = market::current(ctx);
+    if MARKET.with(|m| m.replace(at.id)) != at.id {
+        PRICES.with(|p| p.borrow_mut().clear());
+        ASKED.with(|p| p.borrow_mut().clear());
+        PENDING.with(|p| p.borrow_mut().clear());
+        NO_SELLERS.with(|p| p.borrow_mut().clear());
+        PROBLEM.with(|p| p.borrow_mut().take());
+    }
+
     let doctrines = dc::doctrines_in(&doc, group.as_deref());
     let opts = Options { hull_only };
     let accounts = accounts::export_all();
@@ -128,11 +148,11 @@ pub fn build(ctx: &Ctx) -> Page {
         "Cost to fill",
         &isk(t.cost, loading),
         Some(&if !pricing() {
-            "Jita sell · not fetched yet".to_string()
+            format!("{} sell · not fetched yet", at.name)
         } else if priced_as.is_empty() {
-            "Jita sell".to_string()
+            format!("{} sell", at.name)
         } else {
-            format!("Jita sell · {}", priced_as.join(", "))
+            format!("{} sell · {}", at.name, priced_as.join(", "))
         }),
     );
     cost_tile.add_css_class("accent");
@@ -143,33 +163,42 @@ pub fn build(ctx: &Ctx) -> Page {
         cost_tile,
     ]));
 
+    let problem = PROBLEM.with(|p| p.borrow().clone());
     if loading {
-        body.append(&w::banner("hourglass_empty", "Loading Jita prices for the ships to buy…", w::BannerKind::Info));
-    } else if t.partly_priced > 0 {
-        let mut unpriced: Vec<&str> =
-            groups.iter().flat_map(|g| &g.characters).flat_map(|c| &c.to_buy).flat_map(|p| &p.cost.unpriced).map(String::as_str).collect();
-        unpriced.sort();
-        unpriced.dedup();
-        // One line however many items there are: listing them all here filled the screen with many doctrines, so
-        // the names go in the tooltip.
-        let n = unpriced.len();
-        let banner = w::banner(
-            "info",
-            &format!(
-                "{} fit{} to buy include {n} item{} nobody sells at Jita 4-4, left out of the cost. Hover to see which.",
-                t.partly_priced,
-                if t.partly_priced == 1 { "" } else { "s" },
-                if n == 1 { "" } else { "s" },
-            ),
-            w::BannerKind::Notice,
-        );
-        const SHOWN: usize = 40;
-        let mut tip = unpriced.iter().take(SHOWN).copied().collect::<Vec<_>>().join("\n");
-        if n > SHOWN {
-            tip.push_str(&format!("\n…and {} more", n - SHOWN));
+        body.append(&w::banner("hourglass_empty", &format!("Loading prices at {} for the ships to buy…", at.name), w::BannerKind::Info));
+    } else if let Some(problem) = problem {
+        body.append(&w::banner("error", &problem, w::BannerKind::Error));
+    } else if pricing() {
+        let costs: Vec<&Cost> = groups.iter().flat_map(|g| &g.characters).flat_map(|c| &c.to_buy).map(|p| &p.cost).collect();
+        // Only items the market answered for with no sell orders: one line however many, the names in the tooltip
+        // (listing them all here filled the screen with many doctrines).
+        let mut unsold: Vec<&str> = costs.iter().flat_map(|c| not_sold(c)).collect();
+        unsold.sort();
+        unsold.dedup();
+        if !unsold.is_empty() {
+            let fits = costs.iter().filter(|c| !not_sold(c).is_empty()).count();
+            let n = unsold.len();
+            let banner = w::banner(
+                "info",
+                &format!(
+                    "{fits} fit{} to buy include {n} item{} nobody sells at {}, left out of the cost. Hover to see which.",
+                    if fits == 1 { "" } else { "s" },
+                    if n == 1 { "" } else { "s" },
+                    at.name,
+                ),
+                w::BannerKind::Notice,
+            );
+            banner.set_tooltip_text(Some(&name_list(&unsold)));
+            body.append(&banner);
         }
-        banner.set_tooltip_text(Some(&tip));
-        body.append(&banner);
+        let failed = costs.iter().flat_map(|c| &c.unpriced).filter(|(t, _)| !NO_SELLERS.with(|n| n.borrow().contains(t))).map(|(t, _)| *t).collect::<HashSet<_>>().len();
+        if failed > 0 {
+            body.append(&w::banner(
+                "sync_problem",
+                &format!("{failed} price{} couldn't be loaded. Reload prices tries again.", if failed == 1 { "" } else { "s" }),
+                w::BannerKind::Info,
+            ));
+        }
     }
     let unloaded = chars.iter().filter(|c| c.skills.is_none()).count();
     if unloaded > 0 {
@@ -260,7 +289,7 @@ fn all_list_card(ctx: &Ctx, groups: &[inv::AccountInventory]) -> gtk::Widget {
         let rows: Vec<BuyRow> = list.iter().map(|(c, p)| BuyRow::new(c, p)).collect();
         content.append(&buy_table(rows, true));
         let actions = list_actions(ctx, &list, &who);
-        (title, format!("{ships} ships for {} at Jita: what these characters need to reach their stock targets", isk(cost, false)), actions)
+        (title, format!("{ships} ships for {} at {}: what these characters need to reach their stock targets", isk(cost, false), market::current(ctx).name), actions)
     };
     actions.insert(0, character_picker(ctx, groups, &off, picked.len(), buyers.len()).upcast());
     w::card_with(&title, Some(&subtitle), &actions, &content).upcast()
@@ -485,8 +514,9 @@ fn toolbar(ctx: &Ctx, doc: &dc::DoctrineDoc, group: Option<&str>, hull_only: boo
     let (c, g) = (ctx.clone(), group.map(str::to_string));
     set.connect_clicked(move |_| targets::open(&c, None, g.as_deref()));
     bar.append(&set);
+    bar.append(&market::button(ctx));
     if pricing() {
-        let refresh = w::icon_button("refresh", "Reload Jita prices");
+        let refresh = w::icon_button("refresh", "Reload prices");
         let c = ctx.clone();
         let b2 = bar.clone();
         refresh.connect_clicked(move |_| {
@@ -497,9 +527,10 @@ fn toolbar(ctx: &Ctx, doc: &dc::DoctrineDoc, group: Option<&str>, hull_only: boo
         });
         bar.append(&refresh);
     } else {
-        let get = w::button_icon("sell", "Get Jita prices", Btn::Tonal);
+        let get = w::button_icon("sell", "Get prices", Btn::Tonal);
         get.set_tooltip_text(Some(
-            "Price the ships to buy at Jita. With many doctrines and characters this asks ESI for many order books, so it waits for you.",
+            "Price the ships to buy at the market picked beside this. With many doctrines and characters this asks ESI for many \
+             order books, so it waits for you.",
         ));
         let c = ctx.clone();
         get.connect_clicked(move |_| {
@@ -511,41 +542,103 @@ fn toolbar(ctx: &Ctx, doc: &dc::DoctrineDoc, group: Option<&str>, hull_only: boo
     bar.upcast()
 }
 
-/// Fetches Jita prices for `types`, then rebuilds the page if it's still showing.
+/// Fetches prices at the chosen market for `types`, then rebuilds the page if it's still showing.
 fn fetch_prices(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, types: Vec<i64>, force: bool) {
     ASKED.with(|a| a.borrow_mut().extend(types.iter().copied()));
     PENDING.with(|p| p.borrow_mut().extend(types.iter().copied()));
+    let at = market::current(ctx);
     let core = ctx.core().clone();
     let ctx = ctx.clone();
     let anchor = anchor.as_ref().downgrade();
     let asked = types.clone();
-    crate::rt::run(async move { core.market.jita_sell(&core.esi, &asked, force).await.into_iter().collect::<Vec<_>>() }, move |found| {
-        let got: HashSet<i64> = found.iter().map(|(t, _)| *t).collect();
-        PRICES.with(|p| {
-            let mut p = p.borrow_mut();
-            for (t, price) in found {
-                match price {
-                    Some(v) => p.insert(t, v),
-                    None => p.remove(&t),
-                };
+    let id = at.id;
+    crate::rt::run(
+        async move {
+            if id == 0 {
+                Ok(core.market.jita_sell(&core.esi, &asked, force).await)
+            } else {
+                sm::lowest_sell(&core, id, &asked, force).await
             }
-        });
-        PENDING.with(|p| p.borrow_mut().retain(|t| !types.contains(t)));
-        // Types that failed to load stay asked for: asking again on every rebuild could keep a slow page rebuilding.
-        // Reload prices tries them again.
-        let failed = types.iter().filter(|t| !got.contains(t)).count();
-        if failed > 0 {
-            tracing::info!("{failed} Jita prices couldn't be loaded");
-        }
-        if anchor.upgrade().is_some_and(|w| w.root().is_some()) && ctx.route() == Route::Doctrines {
-            ctx.rebuild();
-        }
-    });
+        },
+        move |result| {
+            // the user picked another market while this loaded: these prices aren't for it
+            if MARKET.with(|m| m.get()) != at.id {
+                return;
+            }
+            PENDING.with(|p| p.borrow_mut().retain(|t| !types.contains(t)));
+            match result {
+                Ok(found) => {
+                    PROBLEM.with(|p| p.borrow_mut().take());
+                    let got: HashSet<i64> = found.keys().copied().collect();
+                    PRICES.with(|p| {
+                        NO_SELLERS.with(|n| {
+                            let (mut p, mut n) = (p.borrow_mut(), n.borrow_mut());
+                            for (t, price) in found {
+                                match price {
+                                    Some(v) => {
+                                        p.insert(t, v);
+                                        n.remove(&t);
+                                    }
+                                    None => {
+                                        p.remove(&t);
+                                        n.insert(t);
+                                    }
+                                }
+                            }
+                        })
+                    });
+                    // Types that failed to load stay asked for: asking again on every rebuild could keep a slow page
+                    // rebuilding. Reload prices tries them again.
+                    let failed = types.iter().filter(|t| !got.contains(t)).count();
+                    if failed > 0 {
+                        tracing::info!("{failed} prices at {} couldn't be loaded", at.name);
+                    }
+                }
+                Err(problem) => {
+                    let text = match problem {
+                        Problem::NoScope => format!(
+                            "None of your characters may read structure markets yet. To price at {}, log a character that can dock \
+                             there in again with \"Add character\" and allow Read Structure Markets.",
+                            at.name
+                        ),
+                        Problem::NoAccess => format!(
+                            "None of your characters that may read structure markets can see the market at {}. Log in again one \
+                             that can dock there, or pick another market.",
+                            at.name
+                        ),
+                        Problem::Failed(e) => format!("Prices at {} couldn't be loaded ({e}). Reload prices tries again.", at.name),
+                    };
+                    PROBLEM.with(|p| *p.borrow_mut() = Some(text));
+                }
+            }
+            if anchor.upgrade().is_some_and(|w| w.root().is_some()) && ctx.route() == Route::Doctrines {
+                ctx.rebuild();
+            }
+        },
+    );
 }
 
 /// From how many characters on the page their cards' tables start folded away: showing every table of 90 characters
 /// at once makes a very long page that's slow to show.
 const MANY: usize = 6;
+
+/// Names of a cost's items the market answered for with no sell orders.
+fn not_sold(cost: &Cost) -> Vec<&str> {
+    NO_SELLERS.with(|n| {
+        let n = n.borrow();
+        cost.unpriced.iter().filter(|(t, _)| n.contains(t)).map(|(_, name)| name.as_str()).collect()
+    })
+}
+
+/// Names one per line for a tooltip, at most 40 of them.
+fn name_list(names: &[&str]) -> String {
+    const SHOWN: usize = 40;
+    let mut tip = names.iter().take(SHOWN).copied().collect::<Vec<_>>().join("\n");
+    if names.len() > SHOWN {
+        tip.push_str(&format!("\n…and {} more", names.len() - SHOWN));
+    }
+    tip
+}
 
 fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: Option<&str>, loading: bool, many: bool) -> gtk::Widget {
     let card = w::vbox(12);
@@ -577,7 +670,7 @@ fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: O
         let v = w::line(&isk(c.cost(), loading), &["title-medium", "numeric"]);
         v.set_xalign(1.0);
         cost.append(&v);
-        let s = w::line(&format!("{} to buy{}", c.ships_to_buy(), if c.partly_priced() { ", partly priced" } else { "" }), &["body-small", "dim"]);
+        let s = w::line(&format!("{} to buy{}", c.ships_to_buy(), if pricing() && !loading && c.partly_priced() { ", partly priced" } else { "" }), &["body-small", "dim"]);
         s.set_xalign(1.0);
         cost.append(&s);
         head.append(&cost);
@@ -672,9 +765,9 @@ fn list_actions(ctx: &Ctx, list: &[(&CharacterInventory, &Purchase)], who: &str)
         Btn::Tonal,
         "Every hull, module, charge and drone to buy, as the game's Multibuy window takes them",
     );
-    let csv_text = list_csv(list);
+    let csv_text = list_csv(list, &market::current(ctx));
     let save = w::button_icon("download", "Save", Btn::Text);
-    save.set_tooltip_text(Some("Save the shopping list as a CSV file: each character's items to buy, with Jita prices"));
+    save.set_tooltip_text(Some("Save the shopping list as a CSV file: each character's items to buy, with their prices"));
     let c = ctx.clone();
     let name = format!("doctrine-shopping-{}.csv", file_slug(who));
     save.connect_clicked(move |_| save_csv(&c, csv_text.clone(), &name));
@@ -682,9 +775,16 @@ fn list_actions(ctx: &Ctx, list: &[(&CharacterInventory, &Purchase)], who: &str)
 }
 
 /// The list per character and item: what each character buys, so a list for several still says who needs what.
-fn list_csv(list: &[(&CharacterInventory, &Purchase)]) -> String {
+fn list_csv(list: &[(&CharacterInventory, &Purchase)], at: &PriceAt) -> String {
     let prices = PRICES.with(|p| p.borrow().clone());
-    let mut rows = vec![["Character", "Deliver to", "Item", "Quantity", "Jita sell each", "Jita sell total"].map(String::from).to_vec()];
+    let mut rows = vec![vec![
+        "Character".to_string(),
+        "Deliver to".into(),
+        "Item".into(),
+        "Quantity".into(),
+        format!("{} sell each", at.name),
+        format!("{} sell total", at.name),
+    ]];
     let mut chars: Vec<&CharacterInventory> = Vec::new();
     for (c, _) in list {
         if !chars.iter().any(|x| x.character_id == c.character_id) {
@@ -861,13 +961,18 @@ fn cost_cell(cost: &Cost, quantity: u32) -> gtk::Widget {
     if !pricing() {
         return two_lines("—", &format!("{quantity} × {}", cost.basis.label().to_lowercase()), "dim");
     }
+    let unsold = not_sold(cost);
+    let unknown = cost.unpriced.len() - unsold.len();
     let mut sub = format!("{quantity} × {}", cost.basis.label().to_lowercase());
-    if !cost.complete() {
-        sub = format!("{sub} · {} unpriced", cost.unpriced.len());
+    if !unsold.is_empty() {
+        sub = format!("{sub} · {} not sold", unsold.len());
+    }
+    if unknown > 0 {
+        sub = format!("{sub} · {unknown} without a price");
     }
     let cell = two_lines(&format!("{} ISK", fmt::isk_short(cost.isk * quantity as f64)), &sub, if cost.basis == Basis::Hull { "warning-text" } else { "dim" });
-    if !cost.complete() {
-        cell.set_tooltip_text(Some(&format!("No Jita sell price: {}", cost.unpriced.join(", "))));
+    if !unsold.is_empty() {
+        cell.set_tooltip_text(Some(&format!("Nobody sells these there, so the cost leaves them out:\n{}", name_list(&unsold))));
     }
     cell
 }

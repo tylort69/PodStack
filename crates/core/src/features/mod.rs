@@ -23,6 +23,8 @@ pub mod doctrine_inventory;
 pub mod doctrine_generate;
 // Stations and structures by name, for stock places, without needing assets there (`place_search`)
 pub mod place_search;
+// Lowest sell prices at a player structure's market, read by a character that can dock there (`structure_market`)
+pub mod structure_market;
 // Assets with assembled ships holding their fittings and cargo, and values rolled up (`asset_tree`)
 pub mod asset_tree;
 

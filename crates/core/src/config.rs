@@ -66,6 +66,7 @@ pub const SCOPES: &[ScopeInfo] = &[
     ScopeInfo { name: "esi-characters.read_blueprints.v1", description: "Read Blueprints" },
     ScopeInfo { name: "esi-planets.manage_planets.v1", description: "Read Planetary Colonies" },
     ScopeInfo { name: "esi-markets.read_character_orders.v1", description: "Read Market Orders" },
+    ScopeInfo { name: "esi-markets.structure_markets.v1", description: "Read Structure Markets" },
     ScopeInfo { name: "esi-characters.read_standings.v1", description: "Read Standings" },
     ScopeInfo { name: "esi-characters.read_agents_research.v1", description: "Read Research Agents" },
     ScopeInfo { name: "esi-characters.read_notifications.v1", description: "Read Notifications" },

@@ -2,7 +2,7 @@
 //! 6 hours in `$XDG_CACHE_HOME/podstack/market.json`), and for the market browser, full order books and daily price
 //! history (kept in memory for as long as ESI caches them).
 
-use crate::esi::{Esi, EsiError};
+use crate::esi::{Auth, Esi, EsiError};
 use crate::store;
 use chrono::{DateTime, Duration, Utc};
 use parking_lot::Mutex;
@@ -162,6 +162,17 @@ struct RawOrder {
     location_id: i64,
 }
 
+/// An order on a player structure's market (both sides come in one list).
+#[derive(Deserialize)]
+struct StructureOrder {
+    price: f64,
+    type_id: i64,
+    is_buy_order: bool,
+}
+
+/// Reading a player structure's market needs this, and docking access to the structure.
+pub const STRUCTURE_MARKET_SCOPE: &str = "esi-markets.structure_markets.v1";
+
 impl Market {
     pub fn load() -> Self {
         Market {
@@ -276,6 +287,43 @@ impl Market {
         let c = self.cache.lock();
         let m = c.sell.get(&key);
         type_ids.iter().filter_map(|id| m.and_then(|m| m.get(id)).map(|e| (*id, e.price))).collect()
+    }
+
+    /// Lowest sell order per type at player structure `structure`, `None` where nobody sells, read with `auth`: a
+    /// character that can dock there and has [`STRUCTURE_MARKET_SCOPE`]. ESI only gives a structure's whole market
+    /// (both sides, every type, in pages), so one read prices every type there and all of them are cached.
+    pub async fn structure_sell(&self, esi: &Esi, auth: &Auth, structure: i64, type_ids: &[i64], force: bool) -> Result<HashMap<i64, Option<f64>>, EsiError> {
+        let key = format!("structure:{structure}");
+        let missing = {
+            let c = self.cache.lock();
+            let m = c.sell.get(&key);
+            type_ids.iter().any(|id| force || !m.and_then(|m| m.get(id)).map(|e| fresh(e.date)).unwrap_or(false))
+        };
+        if missing {
+            let orders: Vec<StructureOrder> =
+                esi.get(format!("markets/structures/{structure}/")).auth(auth).scope(STRUCTURE_MARKET_SCOPE).all_pages().await?;
+            let mut lowest: HashMap<i64, f64> = HashMap::new();
+            for o in orders.iter().filter(|o| !o.is_buy_order) {
+                let p = lowest.entry(o.type_id).or_insert(o.price);
+                *p = p.min(o.price);
+            }
+            let now = Utc::now();
+            {
+                let mut c = self.cache.lock();
+                let m = c.sell.entry(key.clone()).or_default();
+                for (t, p) in &lowest {
+                    m.insert(*t, Entry { date: now, price: Some(*p) });
+                }
+                // asked-for types nobody sells there are known now too
+                for t in type_ids.iter().filter(|t| !lowest.contains_key(t)) {
+                    m.insert(*t, Entry { date: now, price: None });
+                }
+            }
+            self.save();
+        }
+        let c = self.cache.lock();
+        let m = c.sell.get(&key);
+        Ok(type_ids.iter().filter_map(|id| m.and_then(|m| m.get(id)).map(|e| (*id, e.price))).collect())
     }
 
     pub async fn jita_sell(&self, esi: &Esi, type_ids: &[i64], force: bool) -> HashMap<i64, Option<f64>> {

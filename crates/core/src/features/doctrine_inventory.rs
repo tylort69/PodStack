@@ -119,8 +119,9 @@ pub struct Cost {
     /// ISK for everything that has a price.
     pub isk: f64,
     pub basis: Basis,
-    /// Names of items without a price (nobody sells them, or prices haven't loaded): `isk` leaves them out.
-    pub unpriced: Vec<String>,
+    /// Type ids and names of items without a price (nobody sells them, or prices haven't loaded): `isk` leaves them
+    /// out.
+    pub unpriced: Vec<(i64, String)>,
 }
 
 impl Cost {
@@ -140,7 +141,7 @@ pub fn fit_cost(fit: &DoctrineFit, prices: &HashMap<i64, f64>) -> Cost {
     for (t, name, n) in items {
         match prices.get(&t) {
             Some(p) => cost.isk += p * n as f64,
-            None => cost.unpriced.push(name.to_string()),
+            None => cost.unpriced.push((t, name.to_string())),
         }
     }
     cost
@@ -897,7 +898,7 @@ mod tests {
         let hull = fit_cost(&fit("h", SLASHER, None), &prices());
         assert_eq!((hull.basis, hull.isk), (Basis::Hull, 400_000.0));
         let partial = fit_cost(&fit("t", RIFTER, Some(1)), &HashMap::from([(RIFTER, 1.0)]));
-        assert_eq!(partial.unpriced, ["Warp Disruptor II", "EMP S"]);
+        assert_eq!(partial.unpriced.iter().map(|u| u.1.as_str()).collect::<Vec<_>>(), ["Warp Disruptor II", "EMP S"]);
         assert!(!partial.complete());
         assert_eq!(types_to_price([&fit("t", RIFTER, Some(1)), &fit("h", SLASHER, None)]), [178, SLASHER, RIFTER, DISRUPTOR]);
     }
