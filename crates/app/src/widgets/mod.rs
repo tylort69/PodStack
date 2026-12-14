@@ -509,8 +509,9 @@ pub fn no_double_momentum(s: &gtk::ScrolledWindow) {
 pub const MULTIBUY_MAX: usize = 100;
 
 /// A button copying `text` (one item per line) for EVE's Multibuy window. A longer list than Multibuy takes is
-/// split into parts of [`MULTIBUY_MAX`] items with a button each, and a part's button shows a tick once copied, so
-/// it's clear which items are still to buy.
+/// split into parts of [`MULTIBUY_MAX`] items: one menu button opens the parts, each copied with a click and ticked
+/// once copied, so it's clear which items are still to buy. (A button per part in the card's header squeezed the
+/// title to a column of letters with a thousand items.)
 pub fn multibuy_buttons(ctx: &Ctx, text: &str, label: &str, icon_name: &str, kind: Btn, tooltip: &str) -> gtk::Widget {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     if lines.len() <= MULTIBUY_MAX {
@@ -525,33 +526,69 @@ pub fn multibuy_buttons(ctx: &Ctx, text: &str, label: &str, icon_name: &str, kin
         return b.upcast();
     }
     let count = lines.len().div_ceil(MULTIBUY_MAX);
-    let row = hbox(4);
-    row.set_valign(gtk::Align::Center);
-    let note = line(&format!("{label}: {} items in {count} parts", lines.len()), &["label-large", "dim"]);
-    note.set_tooltip_text(Some(&format!("{tooltip}\n\nMultibuy imports {MULTIBUY_MAX} items at a time, so the list comes in parts.")));
-    note.set_margin_end(4);
-    row.append(&note);
+    let mb = gtk::MenuButton::new();
+    let inner = hbox(8);
+    inner.append(&icon_sized(icon_name, 18));
+    inner.append(&gtk::Label::new(Some(&format!("{label} ({count} parts)"))));
+    inner.append(&icon("arrow_drop_down"));
+    mb.set_child(Some(&inner));
+    mb.set_valign(gtk::Align::Center);
+    for c in kind.classes() {
+        mb.add_css_class(c);
+    }
+    mb.set_tooltip_text(Some(&format!("{tooltip}\n\nMultibuy imports {MULTIBUY_MAX} items at a time, so the list comes in parts.")));
+
+    let pop = gtk::Popover::new();
+    let bx = vbox(4);
+    bx.set_margin_start(8);
+    bx.set_margin_end(8);
+    bx.set_margin_top(8);
+    bx.set_margin_bottom(8);
+    let head = crate::widgets::text(&format!("{} items: Multibuy takes {MULTIBUY_MAX} at a time. Copy a part, buy it in game, then the next.", lines.len()), &["body-small", "dim"]);
+    head.set_wrap(true);
+    head.set_max_width_chars(44);
+    head.set_margin_bottom(4);
+    bx.append(&head);
+    let list = vbox(2);
     let name = |l: &str| l.split('\t').next().unwrap_or(l).to_string();
     for (i, part) in lines.chunks(MULTIBUY_MAX).enumerate() {
         let first = i * MULTIBUY_MAX + 1;
         let last = first + part.len() - 1;
-        let title = format!("{} of {count}", i + 1);
-        let b = button_icon(icon_name, &title, kind);
-        b.set_tooltip_text(Some(&format!("Items {first}\u{2013}{last}: {} to {}", name(part[0]), name(part[part.len() - 1]))));
+        let b = gtk::Button::new();
+        b.add_css_class("text-button");
+        let row = hbox(10);
+        let mark = icon_sized("content_copy", 18);
+        row.append(&mark);
+        let words = vbox(0);
+        let title = line(&format!("Part {} of {count}", i + 1), &["body-medium"]);
+        title.set_xalign(0.0);
+        words.append(&title);
+        let sub = line(&format!("Items {first}\u{2013}{last}: {} to {}", name(part[0]), name(part[part.len() - 1])), &["body-small", "dim"]);
+        sub.set_xalign(0.0);
+        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        sub.set_max_width_chars(48);
+        words.append(&sub);
+        row.append(&words);
+        b.set_child(Some(&row));
         let (ctx, text, n) = (ctx.clone(), part.join("\n"), part.len());
-        b.connect_clicked(move |b| {
+        b.connect_clicked(move |_| {
             ctx.window().clipboard().set_text(&text);
             ctx.toast(&format!("Copied part {} of {count} ({n} items) for Multibuy", i + 1));
             // the tick marks the parts already copied
-            let done = hbox(8);
-            done.set_halign(gtk::Align::Center);
-            done.append(&icon_sized("check", 18));
-            done.append(&gtk::Label::new(Some(&title)));
-            b.set_child(Some(&done));
+            mark.set_text("check");
         });
-        row.append(&b);
+        list.append(&b);
     }
-    row.upcast()
+    // a thousand items is ten parts: past a handful the menu scrolls
+    let sw = gtk::ScrolledWindow::new();
+    sw.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    sw.set_propagate_natural_height(true);
+    sw.set_max_content_height(420);
+    sw.set_child(Some(&list));
+    bx.append(&sw);
+    pop.set_child(Some(&bx));
+    mb.set_popover(Some(&pop));
+    mb.upcast()
 }
 
 /// Puts text on the clipboard.
