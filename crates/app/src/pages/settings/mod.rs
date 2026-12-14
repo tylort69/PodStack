@@ -66,7 +66,7 @@ pub fn build(ctx: &Ctx) -> Page {
     let cards: Vec<gtk::Widget> = match tab {
         1 => alerts::cards(ctx),
         2 => vec![login_card(ctx).upcast()],
-        3 => vec![backup::card(ctx).upcast(), data_card(ctx).upcast()],
+        3 => vec![esi_card(ctx).upcast(), backup::card(ctx).upcast(), data_card(ctx).upcast()],
         _ => vec![appearance::card(ctx).upcast(), window_card(ctx).upcast(), updates_card(ctx).upcast()],
     };
     for c in cards {
@@ -320,6 +320,72 @@ fn window_card(ctx: &Ctx) -> gtk::Box {
         ));
     }
     card.append(&dependent);
+    card
+}
+
+/// How long ESI data is kept before it's fetched again, and a button to fetch everything now.
+fn esi_card(ctx: &Ctx) -> gtk::Box {
+    use podstack_core::{Freshness, FRESHNESS_KEY};
+    const CHOICES: [(&str, u32); 10] = [
+        ("As soon as ESI has newer data", 0),
+        ("30 minutes", 30),
+        ("1 hour", 60),
+        ("3 hours", 180),
+        ("6 hours", 360),
+        ("12 hours", 720),
+        ("24 hours", 1440),
+        ("36 hours", 2160),
+        ("48 hours", 2880),
+        ("1 week", 10080),
+    ];
+    let card = settings_card(
+        "update",
+        "ESI data",
+        Some("PodStack saves every character's data and shows it straight away; fresh data from ESI comes in the background (the top bar counts it down)."),
+        &[],
+    );
+    let core = ctx.core().clone();
+    let now: Freshness = core.setting(FRESHNESS_KEY);
+    let labels: Vec<&str> = CHOICES.iter().map(|(l, _)| *l).collect();
+    let selected = CHOICES.iter().position(|(_, m)| *m == now.minutes).unwrap_or(0);
+    let dd = gtk::DropDown::from_strings(&labels);
+    dd.set_selected(selected as u32);
+    dd.set_valign(gtk::Align::Center);
+    {
+        let core = core.clone();
+        dd.connect_selected_notify(move |d| {
+            let minutes = CHOICES.get(d.selected() as usize).map_or(0, |(_, m)| *m);
+            core.set_setting(FRESHNESS_KEY, &Freshness { minutes });
+        });
+    }
+    let lead = w::icon("schedule").upcast::<gtk::Widget>();
+    card.append(&w::list_row(
+        Some(&lead),
+        "Keep data for",
+        Some("Fetch data again only once it's this old: far fewer ESI calls with many characters, but queues and wallets wait too."),
+        Some(dd.upcast_ref()),
+    ));
+
+    let refresh = w::button_icon("refresh", "Refresh all now", Btn::Tonal);
+    refresh.set_valign(gtk::Align::Center);
+    let n = core.characters().len();
+    refresh.set_sensitive(n > 0);
+    {
+        let (ctx, core) = (ctx.clone(), core.clone());
+        refresh.connect_clicked(move |b| {
+            let _guard = crate::rt::RUNTIME.enter();
+            core.refresh_all_now();
+            b.set_sensitive(false);
+            ctx.toast("Fetching everything from ESI: the top bar shows how much is left");
+        });
+    }
+    let lead = w::icon("sync").upcast::<gtk::Widget>();
+    card.append(&w::list_row(
+        Some(&lead),
+        "Refresh everything",
+        Some(&format!("Fetch all data for all {n} character{} from ESI now, however old it is.", if n == 1 { "" } else { "s" })),
+        Some(refresh.upcast_ref()),
+    ));
     card
 }
 

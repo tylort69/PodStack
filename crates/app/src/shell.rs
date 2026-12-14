@@ -99,6 +99,7 @@ pub fn build(app: &gtk::Application, core: Arc<Core>) -> gtk::ApplicationWindow 
     bar.append(&back);
     bar.append(&title);
     bar.append(&actions);
+    bar.append(&refresh_status(&ctx, &core));
     bar.append(&update_button(&ctx, &core));
     bar.append(&clock);
     let tick = move || clock.set_text(&format!("EVE {}", chrono::Utc::now().format("%H:%M")));
@@ -622,6 +623,47 @@ fn debug_widths(window: &gtk::ApplicationWindow, threshold: i32) {
 /// check off). Where this copy can update itself (installed on Windows), it offers to update and restart, or with
 /// "Install updates automatically" downloads the update at once and installs it when PodStack quits; elsewhere it
 /// links the release page.
+/// "Updating 7 of 200" in the top bar while ESI data is being fetched: the pages already show what's saved, and this
+/// says how much is still coming. Opens the ESI data settings.
+fn refresh_status(ctx: &Ctx, core: &Arc<Core>) -> gtk::Button {
+    let b = gtk::Button::new();
+    b.add_css_class("flat");
+    b.set_valign(gtk::Align::Center);
+    b.set_tooltip_text(Some("Fetching character data from ESI: pages show the saved data until it arrives. Settings → Data."));
+    let row = w::hbox(8);
+    row.append(&w::icon("sync"));
+    let col = w::vbox(2);
+    col.set_valign(gtk::Align::Center);
+    let label = w::line("", &["label-medium", "dim", "numeric"]);
+    let bar = gtk::ProgressBar::new();
+    bar.set_size_request(96, -1);
+    col.append(&label);
+    col.append(&bar);
+    row.append(&col);
+    b.set_child(Some(&row));
+    b.set_visible(false);
+    {
+        let ctx = ctx.clone();
+        b.connect_clicked(move |_| {
+            ctx.remember("settings.tab", "Data");
+            ctx.navigate(Route::Settings);
+        });
+    }
+    // polled: progress comes in many small steps, and reading two numbers twice a second costs nothing
+    let (core, weak) = (core.clone(), b.downgrade());
+    glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+        let Some(b) = weak.upgrade() else { return glib::ControlFlow::Break };
+        let (done, total) = core.refresh_wave();
+        b.set_visible(total > 0);
+        if total > 0 {
+            label.set_text(&format!("Updating {} of {total}", (done + 1).min(total)));
+            bar.set_fraction(done as f64 / total as f64);
+        }
+        glib::ControlFlow::Continue
+    });
+    b
+}
+
 fn update_button(ctx: &Ctx, core: &Arc<Core>) -> gtk::Box {
     use podstack_core::features::updates;
     let slot = w::hbox(0);

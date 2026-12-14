@@ -123,6 +123,24 @@ pub struct Settings {
     pub extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// Whether data last fetched as `r` says is due again: ESI's cache time is up, and it's older than the user's
+/// `keep` minutes (0: no minimum). A failed fetch retries on its own schedule.
+fn due(r: &RefreshState, keep: u32, now: chrono::DateTime<Utc>) -> bool {
+    r.next.is_some_and(|n| n <= now)
+        && (keep == 0 || r.error.is_some() || r.last.is_none_or(|l| l + Duration::minutes(keep as i64) <= now))
+}
+
+/// How long character data from ESI is good for before it's fetched again (Settings → ESI data).
+pub const FRESHNESS_KEY: &str = "data.freshness";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Freshness {
+    /// Fetch again only once the data is this many minutes old; 0 means as soon as ESI has newer data (each kind
+    /// of data has its own cache time there, from a minute for a location to hours for assets).
+    #[serde(default)]
+    pub minutes: u32,
+}
+
 pub struct Core {
     pub esi: esi::Esi,
     pub auth: auth::AuthStore,
@@ -134,6 +152,11 @@ pub struct Core {
     tx: broadcast::Sender<Event>,
     dirty: Mutex<HashSet<i64>>,
     refreshing: Mutex<HashMap<i64, (usize, usize)>>,
+    /// ESI fetches finished and started since the refresher was last idle, over every character (the top bar's
+    /// "7 of 200").
+    wave: Mutex<(usize, usize)>,
+    /// One refresh at a time per character for "Refresh all now" and the background loop together.
+    gate: Arc<tokio::sync::Semaphore>,
     deleted: Mutex<HashSet<i64>>,
 }
 
@@ -166,6 +189,8 @@ impl Core {
             tx,
             dirty: Default::default(),
             refreshing: Default::default(),
+            wave: Default::default(),
+            gate: Arc::new(tokio::sync::Semaphore::new(CHARACTERS_AT_ONCE)),
             deleted: Default::default(),
         })
     }
@@ -298,6 +323,9 @@ impl Core {
 
     fn due_domains(&self, c: &Character, force: bool) -> Vec<&'static domains::DomainSpec> {
         let now = Utc::now();
+        // data the user is happy to keep for longer than ESI's own cache time waits until it's that old (failed
+        // fetches still retry on their own schedule)
+        let keep = self.setting::<Freshness>(FRESHNESS_KEY).minutes;
         domains::all()
             .into_iter()
             .filter(|d| match c.refreshes.get(d.key) {
@@ -307,7 +335,7 @@ impl Core {
                         // scope failures stay failed until a new login
                         r.error.as_deref() != Some("scope")
                     } else {
-                        r.next.map(|n| n <= now).unwrap_or(false)
+                        due(r, keep, now)
                     }
                 }
             })
@@ -352,6 +380,7 @@ impl Core {
             r.insert(id, (0, due.len()));
         }
         let total = due.len();
+        self.wave.lock().1 += total;
         self.emit(Event::RefreshProgress { id, done: 0, total });
 
         match self.auth.auth(&self.esi.http, id, 60).await {
@@ -360,6 +389,7 @@ impl Core {
                 for d in &due {
                     self.mark(id, d.key, d.interval_secs, Err(&err));
                 }
+                self.wave.lock().0 += total;
             }
             Ok(auth) => {
                 let cx = domains::Cx { core: self.clone(), id, auth, prev };
@@ -381,6 +411,7 @@ impl Core {
                         }
                     }
                     self.refreshing.lock().insert(id, (done, total));
+                    self.wave.lock().0 += 1;
                     self.emit(Event::RefreshProgress { id, done, total });
                 }
             }
@@ -388,7 +419,13 @@ impl Core {
         // Accelerator detection compares attributes and training speed between refreshes, so it runs right after
         // each one rather than only when a page shows it.
         features::plan_tools::accelerator::refresh(self, id);
-        self.refreshing.lock().remove(&id);
+        {
+            let mut r = self.refreshing.lock();
+            r.remove(&id);
+            if r.is_empty() {
+                *self.wave.lock() = (0, 0);
+            }
+        }
         self.emit(Event::RefreshProgress { id, done: total, total });
         self.flush();
     }
@@ -434,6 +471,22 @@ impl Core {
     }
 
     /// Starts the background refresher and periodic saving. Must be called inside a Tokio runtime.
+    /// ESI fetches done and started since the refresher was last idle, over every character: `(0, 0)` when idle.
+    pub fn refresh_wave(&self) -> (usize, usize) {
+        *self.wave.lock()
+    }
+
+    /// Fetches everything for every character now, whatever the data's age (Settings → ESI data).
+    pub fn refresh_all_now(self: &Arc<Self>) {
+        for c in self.characters() {
+            let (core, id) = (self.clone(), c.id);
+            tokio::spawn(async move {
+                let _p = core.gate.acquire().await;
+                core.refresh_character(id, true).await;
+            });
+        }
+    }
+
     pub fn start(self: &Arc<Self>) {
         // CCP's static data: checks for a newer build now and then every hour (update() itself only asks CCP every
         // few hours).
@@ -451,7 +504,7 @@ impl Core {
         }
         let core = self.clone();
         tokio::spawn(async move {
-            let sem = Arc::new(tokio::sync::Semaphore::new(CHARACTERS_AT_ONCE));
+            let sem = core.gate.clone();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(TICK_SECS));
             loop {
                 tick.tick().await;
@@ -468,5 +521,31 @@ impl Core {
                 core.flush();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+
+    #[test]
+    fn kept_data_waits_until_old_enough() {
+        let now = Utc::now();
+        let r = |age_min: i64, error: bool| RefreshState {
+            last: Some(now - Duration::minutes(age_min)),
+            next: Some(now - Duration::minutes(1)),
+            error: error.then(|| "error".into()),
+            message: None,
+        };
+        // ESI's cache time is up: due unless the user keeps data longer
+        assert!(due(&r(10, false), 0, now));
+        assert!(!due(&r(10, false), 30, now));
+        assert!(due(&r(31, false), 30, now));
+        assert!(!due(&r(60 * 23, false), 24 * 60, now));
+        // a failed fetch retries on its own schedule
+        assert!(due(&r(10, true), 24 * 60, now));
+        // never before ESI's own cache time
+        let early = RefreshState { next: Some(now + Duration::minutes(5)), ..r(600, false) };
+        assert!(!due(&early, 30, now));
     }
 }
