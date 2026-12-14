@@ -699,8 +699,10 @@ pub fn inventory<'a>(
     let mut groups: Vec<AccountInventory<'a>> =
         accounts.list().into_iter().map(|a| AccountInventory { account: Some(a.id), name: a.name, characters: Vec::new() }).collect();
     let mut none = AccountInventory { account: None, name: "No account".into(), characters: Vec::new() };
-    for c in chars {
-        let Some(inv) = character_inventory(c, doctrines, targets, prices, opts) else { continue };
+    // each character's stock is worked out on its own, so on all cores
+    let all = crate::par_map(chars, |c| character_inventory(c, doctrines, targets, prices, opts));
+    for (c, inv) in chars.iter().zip(all) {
+        let Some(inv) = inv else { continue };
         let at = accounts.account_of(c.id).and_then(|a| groups.iter().position(|g| g.account.as_deref() == Some(a)));
         match at {
             Some(i) => groups[i].characters.push(inv),

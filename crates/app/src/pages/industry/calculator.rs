@@ -368,11 +368,7 @@ fn results(ctx: &Ctx, cx: &Context, p: &Prices, bp: &Blueprint, product: i64, so
         })
         .collect();
     let copy_list = mf::multibuy(&j.materials.iter().map(|(t, q)| mf::Purchase { type_id: *t, needed: *q, from_stock: 0, to_buy: *q }).collect::<Vec<_>>());
-    let copy = w::button_icon("content_copy", "Copy multibuy", Btn::Text);
-    {
-        let ctx = ctx.clone();
-        copy.connect_clicked(move |_| w::copy_to_clipboard(&ctx, &copy_list));
-    }
+    let copy = w::multibuy_buttons(ctx, &copy_list, "Copy multibuy", "content_copy", Btn::Text, "The materials, for the game's multibuy window");
     let table = {
         let ctx = ctx.clone();
         Table::new(rows)
@@ -399,7 +395,7 @@ fn results(ctx: &Ctx, cx: &Context, p: &Prices, bp: &Blueprint, product: i64, so
     let hint = w::line("Activate a material that can be built to work it out too.", &["body-small", "dim"]);
     hint.set_xalign(0.0);
     mats.append(&hint);
-    out.push(w::card_with("Materials", Some(&format!("ME {me} · {} runs", fmt::int(inputs.runs))), &[copy.upcast()], &mats).upcast());
+    out.push(w::card_with("Materials", Some(&format!("ME {me} · {} runs", fmt::int(inputs.runs))), &[copy], &mats).upcast());
 
     if let (Some(src), Some((per_run, inv))) = (source, &invention) {
         out.push(invention_card(cx, p, bp, inputs, (src, *per_run, inv), sell_net));

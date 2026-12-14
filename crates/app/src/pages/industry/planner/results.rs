@@ -403,13 +403,14 @@ fn shopping_card(state: &Rc<State>, plan: &Plan, prices: &Prices) -> gtk::Box {
         out.join("\n")
     };
     let multibuy = mf::multibuy(&rows);
-    let copy_multibuy = w::button_icon("shopping_cart", "Copy multibuy", w::Btn::Tonal);
-    copy_multibuy.set_tooltip_text(Some("For the game's multibuy window (Regional market → Multibuy → Import)"));
-    copy_multibuy.set_sensitive(!multibuy.is_empty());
-    {
-        let ctx = state.ctx.clone();
-        copy_multibuy.connect_clicked(move |_| w::copy_to_clipboard(&ctx, &multibuy));
-    }
+    let copy_multibuy = w::multibuy_buttons(
+        &state.ctx,
+        &multibuy,
+        "Copy multibuy",
+        "shopping_cart",
+        w::Btn::Tonal,
+        "For the game's multibuy window (Regional market → Multibuy → Import)",
+    );
     let copy_csv = w::button_icon("table_view", "Copy as CSV", w::Btn::Text);
     {
         let ctx = state.ctx.clone();
@@ -450,7 +451,7 @@ fn shopping_card(state: &Rc<State>, plan: &Plan, prices: &Prices) -> gtk::Box {
     w::card_with(
         "Shopping list",
         Some(&format!("{to_buy} item{} to buy. Switch one on to build it instead.", if to_buy == 1 { "" } else { "s" })),
-        &[copy_multibuy.upcast(), copy_csv.upcast()],
+        &[copy_multibuy, copy_csv.upcast()],
         &table,
     )
 }

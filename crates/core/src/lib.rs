@@ -10,6 +10,8 @@ pub mod character;
 pub mod config;
 pub mod domains;
 pub mod esi;
+mod par;
+pub use par::par_map;
 pub mod features;
 pub mod fmt;
 pub mod market;

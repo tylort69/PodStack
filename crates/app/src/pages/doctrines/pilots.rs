@@ -21,6 +21,40 @@ const SEARCH_KEY: &str = "doctrines.pilots.search";
 
 /// How many fits each of "Hull only" and "Next to train" lists per character before folding the rest away.
 const SHOWN: usize = 3;
+/// How many doctrines "Can fly" lists per character before folding the rest away.
+const SHOWN_READY: usize = 8;
+
+/// A fit on a pilot card, owned so the rows folded away can be built later, when they're opened.
+#[derive(Clone)]
+struct Row {
+    markup: String,
+    plan_title: String,
+    fit: DoctrineFit,
+    check: dc::FitCheck,
+}
+
+impl Row {
+    fn new(s: &Standing) -> Row {
+        Row {
+            markup: doctrine_markup(&s.path, s.doctrine),
+            plan_title: format!("{} ({})", s.fit.name, s.doctrine.name),
+            fit: s.fit.clone(),
+            check: s.check.clone(),
+        }
+    }
+}
+
+/// A fit chip's ship, name and tooltip.
+type Chip = (i64, String, String);
+
+/// A doctrine's fits a pilot can't fly yet, for its skill plan row.
+struct DoctrinePlan {
+    id: String,
+    markup: String,
+    name: String,
+    total: usize,
+    fits: Vec<DoctrineFit>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -158,7 +192,9 @@ fn refill(state: &Rc<State>) {
         state.holder.append(&w::empty_state("person_search", "No characters match", "Try another name."));
         return;
     }
-    let standings: Vec<(&Arc<Character>, dc::PilotStandings)> = chars.iter().map(|c| (*c, dc::pilot_standings(c, &fits))).collect();
+    // each character against every fit: the slow part with many characters and doctrines, so on all cores
+    let standings: Vec<(&Arc<Character>, dc::PilotStandings)> =
+        chars.iter().copied().zip(crate::rt::par_map(&chars, |c| dc::pilot_standings(c, &fits))).collect();
 
     state.holder.append(&summary(&standings, doctrines.len(), fits.len()));
     if let Some(n) = common::unloaded_note(standings.iter().filter(|(c, _)| c.skills.is_none()).count()) {
@@ -169,8 +205,10 @@ fn refill(state: &Rc<State>) {
             let mut sorted = standings;
             // most doctrines first, then most fits, then by name (the list is already in name order)
             sorted.sort_by_key(|(c, s)| (c.skills.is_none(), std::cmp::Reverse(s.doctrines_ready()), std::cmp::Reverse(s.ready.len())));
-            for (c, s) in &sorted {
-                state.holder.append(&pilot_card(&state.ctx, c, s, doctrines.len(), fits.len()));
+            // the training times on each card's plans, worked out on all cores too
+            let times = crate::rt::par_map(&sorted, |(c, s)| plan_times(c, s));
+            for ((c, s), t) in sorted.iter().zip(&times) {
+                state.holder.append(&pilot_card(&state.ctx, c, s, t, doctrines.len(), fits.len()));
             }
         }
         View::Matrix => state.holder.append(&matrix(&standings, &doctrines)),
@@ -216,7 +254,7 @@ fn fit_tooltip(f: &DoctrineFit) -> String {
     t
 }
 
-fn pilot_card(ctx: &Ctx, c: &Arc<Character>, s: &dc::PilotStandings, doctrines: usize, fits: usize) -> gtk::Widget {
+fn pilot_card(ctx: &Ctx, c: &Arc<Character>, s: &dc::PilotStandings, times: &PlanTimes, doctrines: usize, fits: usize) -> gtk::Widget {
     let card = w::vbox(12);
     card.add_css_class("card");
     card.add_css_class("doc-pilot-card");
@@ -260,13 +298,33 @@ fn pilot_card(ctx: &Ctx, c: &Arc<Character>, s: &dc::PilotStandings, doctrines: 
                 None => by_doctrine.push((r, vec![r])),
             }
         }
-        let list = w::vbox(10);
-        for (first, fits) in by_doctrine {
+        let ready_row = |markup: &str, fits: &[Chip]| -> gtk::Widget {
             let row = w::vbox(6);
-            row.append(&w::markup(&doctrine_markup(&first.path, first.doctrine), &["doc-doctrine-path"]));
-            let chips: Vec<gtk::Widget> = fits.iter().map(|f| fit_chip(f.fit.ship_id, &f.fit.name, true, Some(&fit_tooltip(f.fit)))).collect();
+            row.append(&w::markup(markup, &["doc-doctrine-path"]));
+            let chips: Vec<gtk::Widget> = fits.iter().map(|(ship, name, tip)| fit_chip(*ship, name, true, Some(tip))).collect();
             row.append(&browser::chip_row(chips));
-            list.append(&row);
+            row.upcast()
+        };
+        let rows: Vec<(String, Vec<Chip>)> = by_doctrine
+            .into_iter()
+            .map(|(first, fits)| {
+                let chips = fits.iter().map(|f| (f.fit.ship_id, f.fit.name.clone(), fit_tooltip(f.fit))).collect();
+                (doctrine_markup(&first.path, first.doctrine), chips)
+            })
+            .collect();
+        let list = w::vbox(10);
+        for (markup, fits) in rows.iter().take(SHOWN_READY) {
+            list.append(&ready_row(markup, fits));
+        }
+        if rows.len() > SHOWN_READY {
+            let rest: Vec<_> = rows[SHOWN_READY..].to_vec();
+            list.append(&common::lazy_more(rest.len(), move || {
+                let b = w::vbox(10);
+                for (markup, fits) in &rest {
+                    b.append(&ready_row(markup, fits));
+                }
+                b.upcast()
+            }));
         }
         card.append(&list);
     }
@@ -281,67 +339,105 @@ fn pilot_card(ctx: &Ctx, c: &Arc<Character>, s: &dc::PilotStandings, doctrines: 
     let todo: Vec<&Standing> = s.hull_only.iter().chain(&s.missing).collect();
     if !todo.is_empty() {
         card.append(&section_label("SKILL PLANS"));
-        card.append(&plans(ctx, c, &todo));
+        card.append(&plans(ctx, c, &todo, times));
     }
     card.upcast()
 }
 
+/// The training times shown on a pilot card's skill plans: the "most fits first" plan and the doctrines listed before
+/// the rest fold away.
+struct PlanTimes {
+    most: chrono::Duration,
+    doctrines: Vec<chrono::Duration>,
+}
+
+fn plan_times(c: &Character, s: &dc::PilotStandings) -> PlanTimes {
+    let todo: Vec<&Standing> = s.hull_only.iter().chain(&s.missing).collect();
+    if todo.is_empty() {
+        return PlanTimes { most: chrono::Duration::zero(), doctrines: vec![] };
+    }
+    let refs: Vec<&DoctrineFit> = todo.iter().map(|s| s.fit).collect();
+    let most = dc::plan_most_fits(c, &refs).iter().fold(chrono::Duration::zero(), |t, l| t + l.level.time);
+    let doctrines = doctrine_plans(&todo)
+        .iter()
+        .take(SHOWN)
+        .map(|d| {
+            let refs: Vec<&DoctrineFit> = d.fits.iter().collect();
+            fitting::total_time(&dc::plan_for_all(c, &refs))
+        })
+        .collect();
+    PlanTimes { most, doctrines }
+}
+
+/// The fits not flyable yet by doctrine, in the order each doctrine's first fit comes.
+fn doctrine_plans(todo: &[&Standing]) -> Vec<DoctrinePlan> {
+    let mut by_doctrine: Vec<DoctrinePlan> = Vec::new();
+    for t in todo {
+        match by_doctrine.iter_mut().find(|d| d.id == t.doctrine.id) {
+            Some(d) => d.fits.push(t.fit.clone()),
+            None => by_doctrine.push(DoctrinePlan {
+                id: t.doctrine.id.clone(),
+                markup: doctrine_markup(&t.path, t.doctrine),
+                name: t.doctrine.name.clone(),
+                total: t.doctrine.fits.len(),
+                fits: vec![t.fit.clone()],
+            }),
+        }
+    }
+    by_doctrine
+}
+
 /// Skill plans for the fits a character can't fly yet: all of them with the skills most fits need first, and each
 /// doctrine's together. (Each fit's own plan is on its row above.)
-fn plans(ctx: &Ctx, c: &Arc<Character>, todo: &[&Standing]) -> gtk::Widget {
+fn plans(ctx: &Ctx, c: &Arc<Character>, todo: &[&Standing], times: &PlanTimes) -> gtk::Widget {
     let b = w::vbox(0);
     let fits: Vec<DoctrineFit> = todo.iter().map(|s| s.fit.clone()).collect();
-    let refs: Vec<&DoctrineFit> = fits.iter().collect();
-    let most = dc::plan_most_fits(c, &refs);
     let n = todo.len();
-    let time = most.iter().fold(chrono::Duration::zero(), |t, l| t + l.level.time);
     b.append(&plan_row(
         w::icon("trending_up").upcast_ref(),
         "Most fits first",
         &format!("All {n} fit{} not flyable yet, the skills most of them need first", plural(n)),
-        time,
+        times.most,
         &most_fits_buttons(ctx, c, fits),
     ));
 
-    // the doctrines, in the order their first fit comes
-    let mut by_doctrine: Vec<(&Standing, Vec<DoctrineFit>)> = Vec::new();
-    for t in todo {
-        match by_doctrine.iter_mut().find(|(first, _)| first.doctrine.id == t.doctrine.id) {
-            Some((_, v)) => v.push(t.fit.clone()),
-            None => by_doctrine.push((t, vec![t.fit.clone()])),
-        }
+    let mut by_doctrine = doctrine_plans(todo);
+    let rest: Vec<DoctrinePlan> = by_doctrine.split_off(by_doctrine.len().min(SHOWN));
+    for (d, t) in by_doctrine.into_iter().zip(&times.doctrines) {
+        b.append(&doctrine_plan_row(ctx, c, d, Some(*t)));
     }
-    let rows: Vec<gtk::Widget> = by_doctrine
-        .into_iter()
-        .map(|(first, fits)| {
-            let refs: Vec<&DoctrineFit> = fits.iter().collect();
-            let time = fitting::total_time(&dc::plan_for_all(c, &refs));
-            let total = first.doctrine.fits.len();
-            let k = fits.len();
-            let path = w::markup(&doctrine_markup(&first.path, first.doctrine), &["doc-doctrine-path"]);
-            path.set_ellipsize(pango::EllipsizeMode::End);
-            path.set_wrap(false);
-            let buttons = plan_buttons(ctx, c, &first.doctrine.name, move |c| {
-                let refs: Vec<&DoctrineFit> = fits.iter().collect();
-                dc::plan_for_all(c, &refs)
-            });
-            plan_row(path.upcast_ref(), "", &format!("{k} of {total} fit{} to go", plural(total)), time, &buttons)
-        })
-        .collect();
-    let mut rows = rows.into_iter();
-    for r in rows.by_ref().take(SHOWN) {
-        b.append(&r);
-    }
-    let rest: Vec<gtk::Widget> = rows.collect();
     if !rest.is_empty() {
-        let more = w::vbox(0);
-        let n = rest.len();
-        for r in rest {
-            more.append(&r);
-        }
-        b.append(&common::more_expander(n, &more));
+        let (ctx, c) = (ctx.clone(), c.clone());
+        let rest = Rc::new(RefCell::new(Some(rest)));
+        let n = rest.borrow().as_ref().map_or(0, |r| r.len());
+        b.append(&common::lazy_more(n, move || {
+            let more = w::vbox(0);
+            for d in rest.borrow_mut().take().unwrap_or_default() {
+                more.append(&doctrine_plan_row(&ctx, &c, d, None));
+            }
+            more.upcast()
+        }));
     }
     b.upcast()
+}
+
+/// A doctrine's skill plan row: its path, how many fits are left, the training time (worked out here unless given)
+/// and the plan's buttons.
+fn doctrine_plan_row(ctx: &Ctx, c: &Arc<Character>, d: DoctrinePlan, time: Option<chrono::Duration>) -> gtk::Widget {
+    let time = time.unwrap_or_else(|| {
+        let refs: Vec<&DoctrineFit> = d.fits.iter().collect();
+        fitting::total_time(&dc::plan_for_all(c, &refs))
+    });
+    let k = d.fits.len();
+    let path = w::markup(&d.markup, &["doc-doctrine-path"]);
+    path.set_ellipsize(pango::EllipsizeMode::End);
+    path.set_wrap(false);
+    let fits = d.fits;
+    let buttons = plan_buttons(ctx, c, &d.name, move |c| {
+        let refs: Vec<&DoctrineFit> = fits.iter().collect();
+        dc::plan_for_all(c, &refs)
+    });
+    plan_row(path.upcast_ref(), "", &format!("{k} of {} fit{} to go", d.total, plural(d.total)), time, &buttons)
 }
 
 /// A plan's row: what it's for (an icon and a title, or a doctrine's path), a line under it, the training time, and
@@ -417,29 +513,32 @@ fn section_label(t: &str) -> gtk::Label {
 fn train_list(ctx: &Ctx, c: &Arc<Character>, list: &[Standing]) -> gtk::Widget {
     let b = w::vbox(0);
     for s in list.iter().take(SHOWN) {
-        b.append(&train_row(ctx, c, s));
+        b.append(&train_row(ctx, c, &Row::new(s)));
     }
     if list.len() > SHOWN {
-        let rest = w::vbox(0);
-        for s in &list[SHOWN..] {
-            rest.append(&train_row(ctx, c, s));
-        }
-        let more = list.len() - SHOWN;
-        b.append(&common::more_expander(more, &rest));
+        let rest: Vec<Row> = list[SHOWN..].iter().map(Row::new).collect();
+        let (ctx, c) = (ctx.clone(), c.clone());
+        b.append(&common::lazy_more(rest.len(), move || {
+            let more = w::vbox(0);
+            for r in &rest {
+                more.append(&train_row(&ctx, &c, r));
+            }
+            more.upcast()
+        }));
     }
     b.upcast()
 }
 
-fn train_row(ctx: &Ctx, c: &Arc<Character>, s: &Standing) -> gtk::Widget {
+fn train_row(ctx: &Ctx, c: &Arc<Character>, s: &Row) -> gtk::Widget {
     let row = w::hbox(12);
     row.add_css_class("doc-train-row");
-    let chip = fit_chip(s.fit.ship_id, &s.fit.name, false, Some(&fit_tooltip(s.fit)));
+    let chip = fit_chip(s.fit.ship_id, &s.fit.name, false, Some(&fit_tooltip(&s.fit)));
     chip.set_valign(gtk::Align::Center);
     row.append(&chip);
     let texts = w::vbox(2);
     texts.set_hexpand(true);
     texts.set_valign(gtk::Align::Center);
-    let path = w::markup(&doctrine_markup(&s.path, s.doctrine), &["doc-doctrine-path"]);
+    let path = w::markup(&s.markup, &["doc-doctrine-path"]);
     path.set_ellipsize(pango::EllipsizeMode::End);
     path.set_wrap(false);
     texts.append(&path);
@@ -458,7 +557,7 @@ fn train_row(ctx: &Ctx, c: &Arc<Character>, s: &Standing) -> gtk::Widget {
     }));
     row.append(&time);
     let fit = s.fit.clone();
-    row.append(&plan_buttons(ctx, c, &format!("{} ({})", s.fit.name, s.doctrine.name), move |c| dc::plan_for(c, &fit)));
+    row.append(&plan_buttons(ctx, c, &s.plan_title, move |c| dc::plan_for(c, &fit)));
     row.upcast()
 }
 

@@ -138,6 +138,20 @@ pub fn more_expander(n: usize, rest: &impl IsA<gtk::Widget>) -> gtk::Expander {
     exp
 }
 
+/// "3 more" that builds the rest of a list only when it's opened: a page listing many characters would otherwise
+/// build (and lay out) hundreds of hidden rows for each.
+pub fn lazy_more(n: usize, build: impl Fn() -> gtk::Widget + 'static) -> gtk::Expander {
+    let exp = gtk::Expander::new(None);
+    exp.set_label_widget(Some(&w::line(&format!("{n} more"), &["label-large", "dim"])));
+    exp.set_margin_top(4);
+    exp.connect_expanded_notify(move |e| {
+        if e.is_expanded() && e.child().is_none() {
+            e.set_child(Some(&build()));
+        }
+    });
+    exp
+}
+
 /// A muted note for characters whose skills haven't loaded yet.
 pub fn unloaded_note(n: usize) -> Option<gtk::Widget> {
     (n > 0).then(|| {

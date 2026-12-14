@@ -28,3 +28,5 @@ pub fn run<T: Send + 'static>(fut: impl Future<Output = T> + Send + 'static, don
         done(v);
     });
 }
+
+pub use podstack_core::par_map;

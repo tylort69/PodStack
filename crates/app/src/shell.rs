@@ -339,7 +339,17 @@ impl Shell {
     /// Builds the current route's page and shows it (keeping the scroll position when `keep_scroll`).
     fn show(self: &Rc<Self>, keep_scroll: bool) {
         let route = self.ctx.route();
+        let started = std::time::Instant::now();
         let page: Page = pages::build(&self.ctx, route);
+        let built = started.elapsed();
+        // how long a page takes to build and then to show, for finding slow pages (PODSTACK_LOG=debug)
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let title = page.title.clone();
+            self.content.add_tick_callback(move |_, _| {
+                tracing::debug!("page {title}: built in {built:?}, shown after {:?}", started.elapsed());
+                glib::ControlFlow::Break
+            });
+        }
         self.title.set_text(&page.title);
         self.ctx.window().set_title(Some(&format!("{} — {}", page.title, config::APP_NAME)));
         self.back.set_visible(!self.history.borrow().is_empty());

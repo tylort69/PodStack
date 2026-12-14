@@ -42,8 +42,26 @@ thread_local! {
     static ASKED: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
     /// Types being fetched right now.
     static PENDING: RefCell<HashSet<i64>> = RefCell::new(HashSet::new());
+    /// Whether the user asked for Jita prices this session. Pricing a big stock list takes an order-book request per
+    /// item type, so it waits for the user to ask.
+    static PRICING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether PODSTACK_STOCK_TARGETS has opened the dialog already.
     static TARGETS_OPENED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn pricing() -> bool {
+    PRICING.with(|p| p.get())
+}
+
+/// A cost for showing: "—" before the user asked for prices, "…" while they load.
+fn isk(cost: f64, loading: bool) -> String {
+    if !pricing() {
+        "—".into()
+    } else if loading {
+        "…".into()
+    } else {
+        format!("{} ISK", fmt::isk_short(cost))
+    }
 }
 
 pub fn build(ctx: &Ctx) -> Page {
@@ -92,8 +110,8 @@ pub fn build(ctx: &Ctx) -> Page {
 
     // prices for what's to buy that this session hasn't asked for yet
     let wanted = inv::types_to_price(groups.iter().flat_map(|g| &g.characters).flat_map(|c| &c.to_buy).map(|p| p.fit));
-    let ask: Vec<i64> = ASKED.with(|a| wanted.iter().copied().filter(|t| !a.borrow().contains(t)).collect());
-    let loading = !ask.is_empty() || PENDING.with(|p| wanted.iter().any(|t| p.borrow().contains(t)));
+    let ask: Vec<i64> = if pricing() { ASKED.with(|a| wanted.iter().copied().filter(|t| !a.borrow().contains(t)).collect()) } else { vec![] };
+    let loading = pricing() && (!ask.is_empty() || PENDING.with(|p| wanted.iter().any(|t| p.borrow().contains(t))));
     if !ask.is_empty() {
         fetch_prices(ctx, &body, ask, false);
     }
@@ -108,8 +126,14 @@ pub fn build(ctx: &Ctx) -> Page {
     }
     let cost_tile = w::stat_tile(
         "Cost to fill",
-        &if loading { "…".to_string() } else { format!("{} ISK", fmt::isk_short(t.cost)) },
-        Some(&if priced_as.is_empty() { "Jita sell".to_string() } else { format!("Jita sell · {}", priced_as.join(", ")) }),
+        &isk(t.cost, loading),
+        Some(&if !pricing() {
+            "Jita sell · not fetched yet".to_string()
+        } else if priced_as.is_empty() {
+            "Jita sell".to_string()
+        } else {
+            format!("Jita sell · {}", priced_as.join(", "))
+        }),
     );
     cost_tile.add_css_class("accent");
     body.append(&w::tile_row(vec![
@@ -163,12 +187,13 @@ pub fn build(ctx: &Ctx) -> Page {
         body.append(&all_list_card(ctx, &groups));
     }
 
+    let many = groups.iter().map(|g| g.characters.len()).sum::<usize>() > MANY;
     // without any accounts set, everyone is in one "No account" group: no heading for that
     let headings = groups.iter().any(|g| g.account.is_some());
     for g in &groups {
         if !headings {
             for c in &g.characters {
-                body.append(&character_card(ctx, c, &targets, group.as_deref(), loading));
+                body.append(&character_card(ctx, c, &targets, group.as_deref(), loading, many));
             }
             continue;
         }
@@ -178,12 +203,12 @@ pub fn build(ctx: &Ctx) -> Page {
         head.append(&w::line(&g.name, &["title-large"]));
         let n = g.characters.len();
         head.append(&w::line(
-            &format!("{n} character{} · {} ISK to fill", if n == 1 { "" } else { "s" }, fmt::isk_short(g.cost())),
+            &format!("{n} character{} · {} to fill", if n == 1 { "" } else { "s" }, isk(g.cost(), false)),
             &["body-medium", "dim"],
         ));
         body.append(&head);
         for c in &g.characters {
-            body.append(&character_card(ctx, c, &targets, group.as_deref(), loading));
+            body.append(&character_card(ctx, c, &targets, group.as_deref(), loading, many));
         }
     }
 
@@ -224,7 +249,7 @@ fn all_list_card(ctx: &Ctx, groups: &[inv::AccountInventory]) -> gtk::Widget {
         let rows: Vec<BuyRow> = list.iter().map(|(c, p)| BuyRow::new(c, p)).collect();
         content.append(&buy_table(rows, true));
         let actions = list_actions(ctx, &list, &who);
-        (title, format!("{ships} ships for {} ISK at Jita: what these characters need to reach their stock targets", fmt::isk_short(cost)), actions)
+        (title, format!("{ships} ships for {} at Jita: what these characters need to reach their stock targets", isk(cost, false)), actions)
     };
     actions.insert(0, character_picker(ctx, groups, &off, picked.len(), buyers.len()).upcast());
     w::card_with(&title, Some(&subtitle), &actions, &content).upcast()
@@ -295,7 +320,7 @@ fn character_picker(ctx: &Ctx, groups: &[inv::AccountInventory], off: &HashSet<i
                         cb.set_active(!off.contains(&c.character_id));
                         row.append(&cb);
                         let n = c.ships_to_buy();
-                        row.append(&w::line(&format!("{n} ship{} · {} ISK", if n == 1 { "" } else { "s" }, fmt::isk_short(c.cost())), &["body-small", "dim"]));
+                        row.append(&w::line(&format!("{n} ship{} · {}", if n == 1 { "" } else { "s" }, isk(c.cost(), false)), &["body-small", "dim"]));
                         section.append(&row);
                         (c.character_id, c.name.to_lowercase(), cb, row)
                     })
@@ -449,16 +474,29 @@ fn toolbar(ctx: &Ctx, doc: &dc::DoctrineDoc, group: Option<&str>, hull_only: boo
     let (c, g) = (ctx.clone(), group.map(str::to_string));
     set.connect_clicked(move |_| targets::open(&c, None, g.as_deref()));
     bar.append(&set);
-    let refresh = w::icon_button("refresh", "Reload Jita prices");
-    let c = ctx.clone();
-    let b2 = bar.clone();
-    refresh.connect_clicked(move |_| {
-        let types: Vec<i64> = ASKED.with(|a| a.borrow().iter().copied().collect());
-        if !types.is_empty() {
-            fetch_prices(&c, &b2, types, true);
-        }
-    });
-    bar.append(&refresh);
+    if pricing() {
+        let refresh = w::icon_button("refresh", "Reload Jita prices");
+        let c = ctx.clone();
+        let b2 = bar.clone();
+        refresh.connect_clicked(move |_| {
+            let types: Vec<i64> = ASKED.with(|a| a.borrow().iter().copied().collect());
+            if !types.is_empty() {
+                fetch_prices(&c, &b2, types, true);
+            }
+        });
+        bar.append(&refresh);
+    } else {
+        let get = w::button_icon("sell", "Get Jita prices", Btn::Tonal);
+        get.set_tooltip_text(Some(
+            "Price the ships to buy at Jita. With many doctrines and characters this asks ESI for many order books, so it waits for you.",
+        ));
+        let c = ctx.clone();
+        get.connect_clicked(move |_| {
+            PRICING.with(|p| p.set(true));
+            c.rebuild();
+        });
+        bar.append(&get);
+    }
     bar.upcast()
 }
 
@@ -482,15 +520,23 @@ fn fetch_prices(ctx: &Ctx, anchor: &impl IsA<gtk::Widget>, types: Vec<i64>, forc
             }
         });
         PENDING.with(|p| p.borrow_mut().retain(|t| !types.contains(t)));
-        // types that failed to load are asked for again on a later rebuild
-        ASKED.with(|a| a.borrow_mut().retain(|t| got.contains(t) || !types.contains(t)));
+        // Types that failed to load stay asked for: asking again on every rebuild could keep a slow page rebuilding.
+        // Reload prices tries them again.
+        let failed = types.iter().filter(|t| !got.contains(t)).count();
+        if failed > 0 {
+            tracing::info!("{failed} Jita prices couldn't be loaded");
+        }
         if anchor.upgrade().is_some_and(|w| w.root().is_some()) && ctx.route() == Route::Doctrines {
             ctx.rebuild();
         }
     });
 }
 
-fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: Option<&str>, loading: bool) -> gtk::Widget {
+/// From how many characters on the page their cards' tables start folded away: showing every table of 90 characters
+/// at once makes a very long page that's slow to show.
+const MANY: usize = 6;
+
+fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: Option<&str>, loading: bool, many: bool) -> gtk::Widget {
     let card = w::vbox(12);
     card.add_css_class("card");
     let head = w::hbox(12);
@@ -517,7 +563,7 @@ fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: O
     if c.assets_loaded && !c.to_buy.is_empty() {
         let cost = w::vbox(0);
         cost.set_valign(gtk::Align::Center);
-        let v = w::line(&if loading { "…".into() } else { format!("{} ISK", fmt::isk_short(c.cost())) }, &["title-medium", "numeric"]);
+        let v = w::line(&isk(c.cost(), loading), &["title-medium", "numeric"]);
         v.set_xalign(1.0);
         cost.append(&v);
         let s = w::line(&format!("{} to buy{}", c.ships_to_buy(), if c.partly_priced() { ", partly priced" } else { "" }), &["body-small", "dim"]);
@@ -544,14 +590,21 @@ fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: O
     }
 
     let rows: Vec<DoctrineRow> = c.doctrines.iter().map(|d| DoctrineRow::new(d, targets.places(&d.doctrine.id))).collect();
-    card.append(&doctrine_table(rows, c.assets_loaded));
+    let loaded = c.assets_loaded;
+    if many {
+        let key = format!("doctrines.stock.doctrines.{}", c.character_id);
+        let open = ctx.recall(&key).as_deref() == Some("1");
+        card.append(&expander(ctx, &format!("Stock by doctrine ({} doctrines)", rows.len()), key, open, move || doctrine_table(rows, loaded)));
+    } else {
+        card.append(&doctrine_table(rows, loaded));
+    }
     let fits: Vec<FitRow> =
         c.doctrines.iter().flat_map(|d| d.flyable.iter().map(move |l| FitRow::new(d, l, targets.resolve(Some(c.character_id), Some(&d.doctrine.id), Some(&l.fit.id)).1))).collect();
     if !fits.is_empty() {
         let key = format!("doctrines.stock.open.{}", c.character_id);
-        // open by default when something's short, so the gaps are in view
-        let open = ctx.recall(&key).map(|v| v == "1").unwrap_or(c.assets_loaded && c.short() > 0);
-        card.append(&expander(ctx, &format!("Stock by fit ({} fits)", c.flyable()), key, open, &fit_table(fits, c.assets_loaded)));
+        // open by default when something's short, so the gaps are in view (unless there are many cards)
+        let open = ctx.recall(&key).map(|v| v == "1").unwrap_or(!many && c.assets_loaded && c.short() > 0);
+        card.append(&expander(ctx, &format!("Stock by fit ({} fits)", c.flyable()), key, open, move || fit_table(fits, loaded)));
     }
     if c.assets_loaded && !c.to_buy.is_empty() {
         let all: Vec<(&CharacterInventory, &Purchase)> = c.to_buy.iter().map(|p| (c, p)).collect();
@@ -562,23 +615,37 @@ fn character_card(ctx: &Ctx, c: &CharacterInventory, targets: &Targets, group: O
             bar.append(&a);
         }
         list.append(&bar);
-        list.append(&buy_table(rows, false));
         let key = format!("doctrines.stock.list.{}", c.character_id);
         let open = ctx.recall(&key).as_deref() == Some("1");
-        let title = format!("Shopping list ({} ships, {} ISK)", c.ships_to_buy(), if loading { "…".into() } else { fmt::isk_short(c.cost()) });
-        card.append(&expander(ctx, &title, key, open, &list));
+        let title = format!("Shopping list ({} ships, {})", c.ships_to_buy(), isk(c.cost(), loading));
+        card.append(&expander(ctx, &title, key, open, move || {
+            list.append(&buy_table(rows, false));
+            list.upcast()
+        }));
     }
     card.upcast()
 }
 
-/// An expander whose open state survives rebuilds.
-fn expander(ctx: &Ctx, title: &str, key: String, open: bool, child: &impl IsA<gtk::Widget>) -> gtk::Expander {
+/// An expander whose open state survives rebuilds. What's inside is built the first time it opens: with many
+/// characters, building every card's closed tables made the page slow to show.
+fn expander(ctx: &Ctx, title: &str, key: String, open: bool, build: impl FnOnce() -> gtk::Widget + 'static) -> gtk::Expander {
     let exp = gtk::Expander::new(None);
     exp.set_label_widget(Some(&w::line(title, &["label-large"])));
-    exp.set_child(Some(child));
+    let build = RefCell::new(Some(build));
+    let fill = move |e: &gtk::Expander| {
+        if e.is_expanded() {
+            if let Some(b) = build.borrow_mut().take() {
+                e.set_child(Some(&b()));
+            }
+        }
+    };
     exp.set_expanded(open);
+    fill(&exp);
     let c = ctx.clone();
-    exp.connect_expanded_notify(move |e| c.remember(&key, if e.is_expanded() { "1" } else { "0" }));
+    exp.connect_expanded_notify(move |e| {
+        c.remember(&key, if e.is_expanded() { "1" } else { "0" });
+        fill(e);
+    });
     exp
 }
 
@@ -586,21 +653,21 @@ fn expander(ctx: &Ctx, title: &str, key: String, open: bool, child: &impl IsA<gt
 fn list_actions(ctx: &Ctx, list: &[(&CharacterInventory, &Purchase)], who: &str) -> Vec<gtk::Widget> {
     let items = inv::items(list.iter().map(|(_, p)| *p));
     let text = inv::multibuy(&items);
-    let n = items.len();
-    let copy = w::button_icon("content_copy", "Copy for Multibuy", Btn::Tonal);
-    copy.set_tooltip_text(Some("Every hull, module, charge and drone to buy, as the game's Multibuy window takes them"));
-    let c = ctx.clone();
-    copy.connect_clicked(move |_| {
-        c.window().clipboard().set_text(&text);
-        c.toast(&format!("Copied {n} item{} for Multibuy", if n == 1 { "" } else { "s" }));
-    });
+    let copy = w::multibuy_buttons(
+        ctx,
+        &text,
+        "Copy for Multibuy",
+        "content_copy",
+        Btn::Tonal,
+        "Every hull, module, charge and drone to buy, as the game's Multibuy window takes them",
+    );
     let csv_text = list_csv(list);
     let save = w::button_icon("download", "Save", Btn::Text);
     save.set_tooltip_text(Some("Save the shopping list as a CSV file: each character's items to buy, with Jita prices"));
     let c = ctx.clone();
     let name = format!("doctrine-shopping-{}.csv", file_slug(who));
     save.connect_clicked(move |_| save_csv(&c, csv_text.clone(), &name));
-    vec![copy.upcast(), save.upcast()]
+    vec![copy, save.upcast()]
 }
 
 /// The list per character and item: what each character buys, so a list for several still says who needs what.
@@ -707,7 +774,7 @@ fn doctrine_table(rows: Vec<DoctrineRow>, assets: bool) -> gtk::Widget {
     let t = if assets {
         t.num("In stock", move |r| if r.target == 0 { "—".into() } else { format!("{} of {}", r.stock, r.target) }, |r| r.stock as f64)
             .num("Short", move |r| dash(r.short), |r| r.short as f64)
-            .num("Short costs (this doctrine)", |r| if r.short == 0 { "—".into() } else { format!("{} ISK", fmt::isk_short(r.cost)) }, |r| r.cost)
+            .num("Short costs (this doctrine)", |r| if r.short == 0 { "—".into() } else { isk(r.cost, false) }, |r| r.cost)
     } else {
         t
     };
@@ -780,6 +847,9 @@ fn two_lines(top: &str, sub: &str, sub_class: &str) -> gtk::Widget {
 
 /// "1.2B ISK" over "3 × full fit" (and what has no price).
 fn cost_cell(cost: &Cost, quantity: u32) -> gtk::Widget {
+    if !pricing() {
+        return two_lines("—", &format!("{quantity} × {}", cost.basis.label().to_lowercase()), "dim");
+    }
     let mut sub = format!("{quantity} × {}", cost.basis.label().to_lowercase());
     if !cost.complete() {
         sub = format!("{sub} · {} unpriced", cost.unpriced.len());

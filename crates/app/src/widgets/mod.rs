@@ -505,6 +505,55 @@ pub fn no_double_momentum(s: &gtk::ScrolledWindow) {
     let _ = s;
 }
 
+/// The most lines EVE's Multibuy window imports at once; it drops the rest without saying so.
+pub const MULTIBUY_MAX: usize = 100;
+
+/// A button copying `text` (one item per line) for EVE's Multibuy window. A longer list than Multibuy takes is
+/// split into parts of [`MULTIBUY_MAX`] items with a button each, and a part's button shows a tick once copied, so
+/// it's clear which items are still to buy.
+pub fn multibuy_buttons(ctx: &Ctx, text: &str, label: &str, icon_name: &str, kind: Btn, tooltip: &str) -> gtk::Widget {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= MULTIBUY_MAX {
+        let b = button_icon(icon_name, label, kind);
+        b.set_tooltip_text(Some(tooltip));
+        b.set_sensitive(!lines.is_empty());
+        let (ctx, text, n) = (ctx.clone(), lines.join("\n"), lines.len());
+        b.connect_clicked(move |_| {
+            ctx.window().clipboard().set_text(&text);
+            ctx.toast(&format!("Copied {n} item{} for Multibuy", if n == 1 { "" } else { "s" }));
+        });
+        return b.upcast();
+    }
+    let count = lines.len().div_ceil(MULTIBUY_MAX);
+    let row = hbox(4);
+    row.set_valign(gtk::Align::Center);
+    let note = line(&format!("{label}: {} items in {count} parts", lines.len()), &["label-large", "dim"]);
+    note.set_tooltip_text(Some(&format!("{tooltip}\n\nMultibuy imports {MULTIBUY_MAX} items at a time, so the list comes in parts.")));
+    note.set_margin_end(4);
+    row.append(&note);
+    let name = |l: &str| l.split('\t').next().unwrap_or(l).to_string();
+    for (i, part) in lines.chunks(MULTIBUY_MAX).enumerate() {
+        let first = i * MULTIBUY_MAX + 1;
+        let last = first + part.len() - 1;
+        let title = format!("{} of {count}", i + 1);
+        let b = button_icon(icon_name, &title, kind);
+        b.set_tooltip_text(Some(&format!("Items {first}\u{2013}{last}: {} to {}", name(part[0]), name(part[part.len() - 1]))));
+        let (ctx, text, n) = (ctx.clone(), part.join("\n"), part.len());
+        b.connect_clicked(move |b| {
+            ctx.window().clipboard().set_text(&text);
+            ctx.toast(&format!("Copied part {} of {count} ({n} items) for Multibuy", i + 1));
+            // the tick marks the parts already copied
+            let done = hbox(8);
+            done.set_halign(gtk::Align::Center);
+            done.append(&icon_sized("check", 18));
+            done.append(&gtk::Label::new(Some(&title)));
+            b.set_child(Some(&done));
+        });
+        row.append(&b);
+    }
+    row.upcast()
+}
+
 /// Puts text on the clipboard.
 pub fn copy_to_clipboard(ctx: &Ctx, t: &str) {
     ctx.window().clipboard().set_text(t);
