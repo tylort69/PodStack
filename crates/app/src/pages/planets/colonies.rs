@@ -401,7 +401,50 @@ fn characters_table(ctx: &Ctx, characters: &[Arc<Character>], pis: &[PiCharacter
             CharRow { id: c.id, name: c.name(), pi: pi.clone(), skills_known: c.skills.is_some(), colonies_known: c.planets.is_some(), health }
         })
         .collect();
+    let b = w::vbox(6);
+    let holder = w::vbox(0);
+    if rows.len() > FILTER_FROM {
+        // With many characters a name filter is the quickest way to find one, so offer it.
+        let search = w::search_entry("Filter characters by name");
+        let query = ctx.recall(SEARCH_KEY).unwrap_or_default();
+        search.set_text(&query);
+        let fill = {
+            let (ctx, holder, rows) = (ctx.clone(), holder.clone(), Rc::new(rows));
+            move |q: &str| {
+                let q = q.trim().to_lowercase();
+                let shown: Vec<CharRow> = rows.iter().filter(|r| q.is_empty() || r.name.to_lowercase().contains(&q)).cloned().collect();
+                while let Some(c) = holder.first_child() {
+                    holder.remove(&c);
+                }
+                holder.append(&characters_table_of(&ctx, shown, show_character));
+            }
+        };
+        fill(&query);
+        let ctx = ctx.clone();
+        search.connect_search_changed(move |s| {
+            ctx.remember(SEARCH_KEY, s.text().to_string());
+            fill(&s.text());
+        });
+        b.append(&search);
+    } else {
+        holder.append(&characters_table_of(ctx, rows, show_character));
+    }
+    b.append(&holder);
+    let legend: Vec<String> = SKILL_NAMES.iter().map(|(s, l)| format!("{s} {l}")).collect();
+    let note = w::line(&legend.join(" · "), &["body-small", "dim"]);
+    note.set_wrap(true);
+    note.set_xalign(0.0);
+    b.append(&note);
+    b.upcast()
+}
+
+/// Characters above which the PI skills table gets a name filter.
+const FILTER_FROM: usize = 8;
+const SEARCH_KEY: &str = "planets.characters.search";
+
+fn characters_table_of(ctx: &Ctx, rows: Vec<CharRow>, show_character: bool) -> gtk::Widget {
     let mut t = Table::new(rows)
+        .empty_text("No character matches")
         .widget_sorted(
             "Character",
             |r| {
@@ -446,7 +489,7 @@ fn characters_table(ctx: &Ctx, characters: &[Arc<Character>], pis: &[PiCharacter
         );
     }
     let ctx2 = ctx.clone();
-    let table = t
+    t
         .widget_sorted(
             "Colonies",
             |r| {
@@ -470,22 +513,14 @@ fn characters_table(ctx: &Ctx, characters: &[Arc<Character>], pis: &[PiCharacter
                 key(a).cmp(&key(b))
             },
         )
-        .min_height(120)
-        .max_height(320)
+        // Tall enough for about eight characters before it scrolls; a short list is only as tall as its rows.
+        .max_height(540)
         .on_activate(move |r| {
             if show_character {
                 ctx2.navigate(Route::Character(r.id, CharTab::Planets));
             }
         })
-        .build();
-    let b = w::vbox(6);
-    b.append(&table);
-    let legend: Vec<String> = SKILL_NAMES.iter().map(|(s, l)| format!("{s} {l}")).collect();
-    let note = w::line(&legend.join(" · "), &["body-small", "dim"]);
-    note.set_wrap(true);
-    note.set_xalign(0.0);
-    b.append(&note);
-    b.upcast()
+        .build()
 }
 
 // ---------- colony cards ----------
